@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# 秘密與本機設定（不得提交）
+.env
+*.pfx
+*.p12
+*.pem
+secrets/
+
+# 實際交易資料（不得提交）
+data/
+*.db
+*.sqlite
+*.sqlite3
+log/
+logs/
