@@ -90,6 +90,15 @@ _MIGRATIONS: list[list[str]] = [
             finalized_through TEXT NOT NULL
         )""",
     ],
+    # v3 → v4：開始記帳前已付、折讓還沒退回的月份手續費（月退制券商，從對帳單查得）
+    [
+        """CREATE TABLE prestart_fees (
+            broker    TEXT NOT NULL,
+            month     TEXT NOT NULL,
+            fee_total TEXT NOT NULL,
+            PRIMARY KEY (broker, month)
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -197,6 +206,23 @@ class Storage:
             self._conn.execute("INSERT OR REPLACE INTO sync_state VALUES (?, ?)", (broker, end.isoformat()))
         return written
 
+    # ---- 開始記帳前的手續費（月退用）----
+    def prestart_fees(self, broker: str | None = None) -> dict[tuple[str, str], Decimal]:
+        sql, args = "SELECT broker, month, fee_total FROM prestart_fees", ()
+        if broker is not None:
+            sql, args = sql + " WHERE broker = ?", (broker,)
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return {(r[0], r[1]): Decimal(r[2]) for r in rows}
+
+    def save_prestart_fees(self, broker: str, fees: dict[str, Decimal]) -> None:
+        """整批取代這家券商的記錄（月份 → 手續費合計；0 也要存，代表已查過）。"""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM prestart_fees WHERE broker = ?", (broker,))
+            self._conn.executemany(
+                "INSERT INTO prestart_fees VALUES (?, ?, ?)", [(broker, m, str(v)) for m, v in sorted(fees.items())]
+            )
+
     # ---- 期初持股 ----
     def add_opening(self, trade: Trade, recorded_at: datetime) -> bool:
         """期初持股：成交與等額「投入本金」同一個交易寫入，剩餘資金不變。已存在則不重複寫，回傳 False。"""
@@ -295,6 +321,24 @@ class Storage:
                 "INSERT OR REPLACE INTO equity_history VALUES (?,?,?,?,?)",
                 (s.as_of.isoformat(), str(s.net_deposit), str(s.cash), str(s.market_value), str(s.total_equity)),
             )
+
+    def daily_equity(self, year: int | None = None) -> list[tuple[date, Decimal, Decimal, Decimal, Decimal]]:
+        """每天一筆：取當天最後一次記錄。回傳（日期, 投入成本, 剩餘資金, 持股市值, 總價值），依日期排序。"""
+        since = datetime(year, 1, 1) if year is not None else None
+        last: dict[date, tuple[date, Decimal, Decimal, Decimal, Decimal]] = {}
+        for t, deposit, cash, mv, equity in self.equity_history(since):
+            if year is not None and t.year != year:
+                continue
+            last[t.date()] = (t.date(), deposit, cash, mv, equity)  # 依時間排序，後面的覆蓋前面
+        return [last[d] for d in sorted(last)]
+
+    def equity_years(self) -> list[int]:
+        """有本金走勢紀錄的年份，新到舊。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT substr(as_of, 1, 4) FROM equity_history ORDER BY 1 DESC"
+            ).fetchall()
+        return [int(r[0]) for r in rows]
 
     def latest_snapshot_time(self) -> datetime | None:
         with self._lock:

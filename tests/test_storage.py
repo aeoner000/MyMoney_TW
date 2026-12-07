@@ -87,3 +87,20 @@ def test_fee_rebate_kind_after_upgrade(tmp_path):
     st = Storage(tmp_path / "r.db")
     assert st.add_cash_flow(CashFlow("r1", CashFlowKind.FEE_REBATE, Decimal("1026"), NOW, "11 月退佣"))
     assert st.list_cash_flows()[0].kind is CashFlowKind.FEE_REBATE
+
+
+def test_daily_equity_keeps_last_record_per_day_and_filters_year():
+    from mymoney.models import PortfolioSnapshot
+
+    st = Storage(":memory:")
+    for when, equity in (
+        (datetime(2025, 12, 31, 13, 30), 90),
+        (datetime(2026, 1, 2, 9, 0), 100),
+        (datetime(2026, 1, 2, 13, 30), 110),  # 同一天取最後一筆
+        (datetime(2026, 1, 5, 10, 0), 120),
+    ):
+        st.save_snapshot(PortfolioSnapshot(when, Decimal(80), Decimal(equity), (), Decimal(0)))
+    assert st.equity_years() == [2026, 2025]
+    days = st.daily_equity(2026)
+    assert [(d[0].day, d[4]) for d in days] == [(2, Decimal(110)), (5, Decimal(120))]
+    assert len(st.daily_equity()) == 3

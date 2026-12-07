@@ -63,12 +63,17 @@ def main() -> int:
     for f in r.finalized:
         print(f"  {f.broker}：用對帳單補齊 {f.start}～{f.end}，成交 {f.trades} 筆")
     print(f"  新增今日成交：{len(r.new_trades)} 筆")
+    for t in r.opening_imported:
+        print(f"  自動匯入期初持股：{t.broker} {t.symbol} {t.quantity:,} 股")
     for w in r.warnings:
         print(f"  警告：{w}")
     if r.ledger_error:
         print(f"  帳本錯誤：{r.ledger_error}")
     for d in r.holdings_diffs:
         print(f"  對帳不一致：{d.broker} {d.symbol} 帳本 {d.ledger_qty} 股、券商 {d.broker_qty} 股")
+    for p in r.pending_rebates:
+        amount = f"{p.fee_total:,.0f} × {p.rate} = {p.amount:,.0f}"
+        print(f"  待退折讓：{p.broker} {p.month} 手續費 {amount}，{p.pay_at:%m/%d} 退回")
     if r.snapshot is not None:
         s = r.snapshot
         print(f"  本金價值 {s.total_equity:,.0f}　剩餘資金 {s.cash:,.0f}　持股市值 {s.market_value:,.0f}")

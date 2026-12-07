@@ -1,0 +1,48 @@
+# 交接文件
+
+> 更新日期：2026-12-07｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
+> 這不是規格。系統規格、計算規則與券商欄位對照以 [README](README.md)、[設計說明](docs/DESIGN.md)、[安裝與使用](docs/SETUP.md) 為準。
+
+## 一、接手先讀什麼
+1. [README.md](README.md)：專案目標、畫面功能、目前進度表、快速開始與目錄結構。
+2. [AGENTS.md](AGENTS.md)：開發規則與紅線（`CLAUDE.md` 只指向它）。
+3. [docs/DESIGN.md](docs/DESIGN.md)：分層架構、核心規則、本金與手續費計算、SQLite 資料表（v4）、成交序號與「待實測確認」清單。
+4. [docs/SETUP.md](docs/SETUP.md)：環境安裝、`.env` 設定、台新／凱基憑證與連線設定、每日使用與排程。
+
+## 二、目前進度與狀態（2026-12-07）
+- **核心定位**：只讀不下單的台股帳務與本金即時儀表板（Streamlit + SQLite）。金額一律使用 `Decimal`，快照不使用未來資料，券商只呼叫登入、查成交、查庫存、查對帳單、取報價與登出。
+- **測試與品質檢查**：`pytest -q` 94 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
+- **已完成項目**：
+  - **帳本與手續費計算（Implemented）**：平均成本法、已實現／未實現損益、現金股利、`as_of` 時間截斷；支援日扣／月退手續費折讓、最低手續費（整股 20 元／零股 1 元）、ETF／債券 ETF／手動當沖稅率；支援開始記帳前已付但隔月才退的 `prestart_fees` 計算。
+  - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v4`（`trades`、`cash_flows`、`equity_history`、`sync_state`、`prestart_fees`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
+  - **報價來源（Verified，2026-12-07）**：證交所公開即時報價（`mis.twse.com.tw`，上市／上櫃／ETF 實測可取價，更新間隔下限 5 秒）。
+  - **台新 `taishin_sdk 1.0.2`（Implemented）**：2026-12-07 正式環境登入、查今日成交、查庫存、對帳單回補（近 60 天 70 筆成交，序號不重複）及期初持股自動匯入（於資料庫複本實測，對帳差異歸零）。
+  - **凱基 `kgisuperpy 2.1.4`（Implemented）**：2026-12-07 正式環境登入（CA 憑證驗證通過）、`set_Account` 選取證券帳號、查今日成交、查庫存（目前無持股）、對帳單回補（近 60 天 44 筆成交）；期初持股匯入尚未實作。
+  - **Streamlit 儀表板與 CLI（Implemented）**：左側精簡為 4 個分頁（持股明細、本金走勢（每日折線＋年度切換）、成交紀錄、本金異動）；上方顯示總價值、剩餘資金、持股市值與「立即更新」「＋ 修改本金」按鈕（已移除手動新增成交）；提供 `scripts/check_connection.py`（預設遮蔽個資）與 `scripts/sync_once.py`（適合排程）。
+
+## 三、這台電腦的環境與注意事項
+- **系統與套件**：Windows 10+、Python 3.12+、uv 管理 `.venv` 與 `uv.lock`；正式 SQLite 資料在 `data/mymoney.db`（不進 Git）。
+- **台新 `taishin_sdk 1.0.2`**：
+  - 無模擬環境，登入即正式帳號。
+  - 安裝檔（wheel）放在 `vendor/`、憑證 `.pfx` 放在 `secrets/`，兩者皆不進 Git；換電腦時須先放回 `vendor/` 再執行 `uv sync`。
+- **凱基 `kgisuperpy 2.1.4`**：
+  - Windows 上直接讀取系統憑證區安裝的凱基 CA 憑證（本機憑證有效期限至 **2027-01-01**）與 64 位元 ATL 憑證元件，不需在 `.env` 填 `.pfx`。
+  - 若正式環境登入在 `[Login2][CheckCAInfo]` 發生 `access violation`，通常是 `careg.bat` 註冊了舊版（2.5.12）元件所致；以系統管理員身分執行 `regsvr32 "C:\Program Files\Common Files\KGICGCAPIATL2x64.dll"` 即可修復（見 [docs/SETUP.md](docs/SETUP.md) 第 5.2 節）。
+  - 測試主機 `itradetest.kgi.com.tw` 夜間常不開放（錯誤碼 `12029`），檢查連線可直接測正式環境（程式只查詢不下單）。
+- **本機不進 Git 的項目**：`.env`、`secrets/`、`vendor/`、`data/`、`*.db`、`log/`、`*.log`、`*.log.*`、`errMsg.ini`、`.vscode/`。
+
+## 四、Git 狀態
+- **倉庫與分支**：GitHub 私人倉庫 `MyMoney_TW`（帳號 `aeoner000`）；`feat/broker-sync-and-backfill` 已合併進 `main` 並設定追蹤 `origin/main`。
+- **提交紅線**：絕不提交 `.env`、`secrets/`、`vendor/`、`data/`、`log/`、`*.log*`、`errMsg.ini` 或 `.vscode/`，也不在文件與輸出中寫入身分證字號、密碼、券商帳號或個人信箱。
+
+## 五、待實測確認與限制
+完整待確認欄位表見 [docs/DESIGN.md「待實測確認」](docs/DESIGN.md#待實測確認)。目前主要未實測項目：
+- **盤中即時成交欄位**：`kgisuperpy` `ExecReport` 與 `taishin_sdk` `get_filled_detail` 的部分欄位假設（清單第 #1、#2、#4、#5、#6、#7、#9、#10 項）待下一筆真實盤中成交確認。
+- **跨日對帳單定稿**：目前僅以近 60 天對帳單在資料庫複本驗證 `sync_once.py`，尚未歷經真實跨日補抓與定稿。
+- **凱基期初持股匯入**：因凱基帳戶目前無庫存，`kgi.py` 尚未實作含成本的 `fetch_positions()`。
+- **配股（股票股利）**：目前畫面無手動輸入管道，收到配股時上方會提示帳本與券商庫存不一致。
+
+## 六、建議的下一步
+1. 在下一筆真實交易日成交發生時，透過對帳提示與 `scripts/check_connection.py` 核對 [docs/DESIGN.md「待實測確認」](docs/DESIGN.md#待實測確認) 的剩餘欄位，並觀察真實跨日對帳單定稿是否正常。
+2. 依需求於 Windows 工作排程器設定每日盤後執行 `uv run python scripts/sync_once.py`；並留意凱基 CA 憑證於 **2027-01-01** 到期前完成展延。
+3. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳，以及未開程式日子的歷史每日淨值補算。

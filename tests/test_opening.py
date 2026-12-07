@@ -139,3 +139,36 @@ def test_opening_fee_not_in_monthly_rebate():
     normal = Trade("taishin", "20261208-A1-1000", "2317", Side.BUY, 1000, D("100"), D("142"), D(0), NOW)
     [r] = monthly_rebates([opening, normal], s.fees_for)
     assert r.fee_total == D("142")
+
+
+class FailingTrades(FakeTaishin):
+    def fetch_new_trades(self):
+        raise ConnectionError("查成交逾時")
+
+
+def _auto_tracker(src):
+    clock = Clock(NOW)
+    st = Storage(":memory:")
+    st.add_cash_flow(CashFlow("dep", CashFlowKind.DEPOSIT, D("500000"), START))
+    return st, Tracker(st, [src], MockQuotes(clock=clock), clock=clock, auto_opening=True)
+
+
+def test_auto_opening_imports_once_and_keeps_cash():
+    src = FakeTaishin([BrokerPosition("2330", 300, D("180256"), D("600.00"))])
+    _, tracker = _auto_tracker(src)
+    r = tracker.refresh()
+    assert [t.symbol for t in r.opening_imported] == ["2330"]
+    assert r.holdings_diffs == [] and r.snapshot.cash == D("500000")
+    assert r.snapshot.net_deposit == D("680256")
+
+    # 之後券商多出來的股數（例如配股）只提示，不再自動補
+    src.positions = [BrokerPosition("2330", 330, D("180256"), D("546.23"))]
+    r = tracker.refresh()
+    assert r.opening_imported == []
+    assert [(d.ledger_qty, d.broker_qty) for d in r.holdings_diffs] == [(300, 330)]
+
+
+def test_auto_opening_skipped_when_trade_query_failed():
+    st, tracker = _auto_tracker(FailingTrades([BrokerPosition("2330", 300, D("180256"), D("600.00"))]))
+    r = tracker.refresh()
+    assert r.opening_imported == [] and st.list_trades() == []  # 可能漏抓今日成交，不能當期初

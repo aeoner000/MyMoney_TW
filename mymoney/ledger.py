@@ -118,9 +118,21 @@ class MonthlyRebate:
         return f"{self.month} 手續費 {self.fee_total:,.0f} × {self.rate} 自動折讓"
 
 
-def monthly_rebates(trades: Iterable[Trade], fees_for: Callable[[str], FeeSchedule]) -> list[MonthlyRebate]:
-    """月退制券商：依成交月份加總記錄的手續費，算出隔月要退回的金額。"""
+def monthly_rebates(
+    trades: Iterable[Trade],
+    fees_for: Callable[[str], FeeSchedule],
+    prestart_fees: Mapping[tuple[str, str], Decimal] | None = None,
+) -> list[MonthlyRebate]:
+    """月退制券商：依成交月份加總記錄的手續費，算出隔月要退回的金額。
+
+    prestart_fees：{(券商, "YYYY-MM"): 手續費}，開始記帳前已付、但折讓還沒退回的月份（從對帳單查得），
+    一起算進該月的折讓。
+    """
     totals: dict[tuple[str, int, int], Decimal] = {}
+    for (broker, month), fee in (prestart_fees or {}).items():
+        if fees_for(broker).monthly_rebate:
+            key = (broker, int(month[:4]), int(month[5:7]))
+            totals[key] = totals.get(key, Decimal(0)) + fee
     for t in trades:
         # 期初持股的手續費是開始記帳前就付的，不算進記帳後的月退
         if fees_for(t.broker).monthly_rebate and not t.is_opening:

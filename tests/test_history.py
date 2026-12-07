@@ -28,8 +28,8 @@ class Clock:
         return self.t
 
 
-def _t(tid, day, side=Side.BUY, qty=1000, price="100", fee="85", tax="0", broker="taishin", hour=13):
-    return Trade(broker, tid, "2330", side, qty, D(price), D(fee), D(tax), datetime(2026, 12, day, hour, 30))
+def _t(tid, day, side=Side.BUY, qty=1000, price="100", fee="85", tax="0", broker="taishin", hour=13, month=12):
+    return Trade(broker, tid, "2330", side, qty, D(price), D(fee), D(tax), datetime(2026, month, day, hour, 30))
 
 
 class FakeBroker:
@@ -239,3 +239,52 @@ def test_statement_not_ready_keeps_live_trades():
     tracker.refresh()
     assert st.finalized_through("taishin") == date(2026, 12, 9)
     assert "20261209-A1-F1" in {t.trade_id for t in st.list_trades()}
+
+
+# ---- 開始記帳前已付、折讓還沒退回的手續費 ----
+def _monthly_tracker(now: datetime):
+    from mymoney.fees import FeeSchedule
+
+    monthly = FeeSchedule(discount=D("0.3"), monthly_rebate=True, rebate_day=10)
+    clock = Clock(now)
+    st = Storage(":memory:")
+    st.add_cash_flow(CashFlow("dep", CashFlowKind.DEPOSIT, D("1000000"), START))  # 12/7 08:00 開始記帳
+    broker = FakeBroker()
+    tracker = Tracker(st, [broker], MockQuotes(clock=clock), clock=clock, fees_for=lambda _b: monthly)
+    return clock, st, broker, tracker
+
+
+def test_prestart_months_cover_unpaid_rebates():
+    _, _, _, tracker = _monthly_tracker(datetime(2026, 12, 7, 20, 0))
+    # 11 月的折讓 12/10 才退、12 月的 1/10 才退，都還沒進交割戶餘額；記帳當天的成交由對帳單定稿，不算在內
+    assert tracker.prestart_months("taishin") == (date(2026, 11, 1), date(2026, 12, 6), ["2026-11", "2026-12"])
+
+
+def test_prestart_fees_count_in_rebates_and_paid_on_day():
+    clock, st, broker, tracker = _monthly_tracker(datetime(2026, 12, 7, 20, 0))
+    broker.history = [_t("20261105-A1-F1", 5, fee="1000", month=11), _t("20261203-B1-F1", 3, fee="200")]
+    r = tracker.refresh()
+    assert st.prestart_fees("taishin") == {("taishin", "2026-11"): D(1000), ("taishin", "2026-12"): D(200)}
+    assert {(p.month, p.amount) for p in r.pending_rebates} == {("2026-11", D(700)), ("2026-12", D(140))}
+    assert r.snapshot.rebate_receivable == D(840)
+    assert r.snapshot.cash == D("1000000")  # 剩餘資金不變，持股也不受影響
+    assert r.snapshot.positions == ()
+
+    broker.calls.clear()
+    clock.t = datetime(2026, 12, 10, 9, 0)  # 11 月折讓退回日
+    r = tracker.refresh()
+    assert not any(c[0] == "history" and c[1] < date(2026, 12, 7) for c in broker.calls)  # 只查一次
+    assert r.snapshot.cash == D("1000700")
+    assert [p.month for p in r.pending_rebates] == ["2026-12"]
+
+
+def test_prestart_fee_query_failure_retries():
+    clock, st, broker, tracker = _monthly_tracker(datetime(2026, 12, 7, 20, 0))
+    broker.fail_history = True
+    r = tracker.refresh()
+    assert any("記帳前手續費失敗" in w for w in r.warnings) and st.prestart_fees() == {}
+    broker.fail_history = False
+    broker.history = [_t("20261105-A1-F1", 5, fee="1000", month=11)]
+    clock.t += timedelta(hours=1)
+    tracker.refresh()
+    assert st.prestart_fees()[("taishin", "2026-11")] == D(1000)

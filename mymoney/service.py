@@ -79,6 +79,7 @@ class RefreshResult:
     synced: bool = False  # 這次有沒有向券商與報價來源查詢（沒到查詢時間時只用資料庫重算）
     last_sync_at: datetime | None = None
     finalized: list[FinalizedRange] = field(default_factory=list)  # 這次用對帳單定稿的日期範圍
+    opening_imported: list[Trade] = field(default_factory=list)  # 這次自動匯入的期初持股
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,9 +105,13 @@ class Tracker:
         startup_warnings: Sequence[str] = (),
         fees_for: Callable[[str], FeeSchedule] = lambda _broker: DEFAULT_FEES,
         sync_seconds: int = 0,
+        auto_opening: bool = False,
     ) -> None:
         self.storage = storage
         self.sync_seconds = sync_seconds  # 自動查詢間隔；0 = 每次 refresh 都查（測試、命令列用）
+        # True：券商第一次查到庫存、帳本還沒有這家的期初持股時，自動匯入（之後的差異只提示，不自動補）
+        self.auto_opening = auto_opening
+        self._fresh_positions: set[str] = set()  # 這次同步成功查到庫存成本的券商
         self.sources = list(sources)
         self.quote_source = quote_source
         self._snapshot_every = timedelta(seconds=snapshot_seconds)
@@ -139,6 +144,7 @@ class Tracker:
             startup_warnings=warnings,
             fees_for=settings.fees_for,
             sync_seconds=settings.sync_seconds,
+            auto_opening=True,
         )
 
     def sync_due(self, now: datetime) -> bool:
@@ -151,14 +157,21 @@ class Tracker:
         """force=True 或到了查詢時間才向券商、報價來源查詢；否則只用資料庫與上次報價重算。"""
         result = RefreshResult(as_of=self._clock(), snapshot=None, warnings=list(self.startup_warnings))
         result.synced = force or self.sync_due(result.as_of)
+        failed: set[str] = set()
         if result.synced:
             self._finalize_history(result)
+            self._load_prestart_fees(result)
             for src in self.sources:
                 try:
                     result.new_trades += self.storage.add_trades(src.fetch_new_trades(), recorded_at=result.as_of)
                 except Exception as e:  # noqa: BLE001
+                    failed.add(src.name)
                     result.warnings.append(f"{src.name} 查詢成交失敗：{e}")
                 result.warnings += [f"{src.name} 略過：{m}" for m in getattr(src, "skipped", [])]
+
+        self._check_holdings(result, run=result.synced or bool(result.finalized))
+        if result.synced and self.auto_opening:
+            self._auto_import_opening(result, failed)
 
         trades = self.storage.list_trades()
         held = sorted(s for s, q in holdings_by_symbol(trades).items() if q > 0)
@@ -187,7 +200,6 @@ class Tracker:
             self.storage.save_snapshot(result.snapshot)
             self._last_saved = result.as_of
 
-        self._check_holdings(result, run=result.synced or bool(result.finalized))
         if result.synced:
             self._last_sync = result.as_of
         result.last_sync_at = self._last_sync
@@ -242,6 +254,50 @@ class Tracker:
             result.finalized.append(FinalizedRange(src.name, start, end, written))
             result.warnings += [f"{src.name} 對帳單略過：{m}" for m in getattr(src, "skipped", [])]
 
+    def prestart_months(self, broker: str) -> tuple[date, date, list[str]] | None:
+        """開始記帳前、折讓還沒退回的月份與要查的日期範圍。
+
+        月退在隔月 rebate_day 退回；退回日晚於第一筆本金時間的月份（通常是記帳當月與上個月），
+        它的折讓還沒進到你輸入的交割戶餘額，要從對帳單把那段期間已付的手續費找回來。
+        """
+        s = self._fees_for(broker)
+        flows = self.storage.list_cash_flows()
+        first_day = self.history_start()
+        if not s.monthly_rebate or not flows or first_day is None:
+            return None
+        start_at = min(f.occurred_at for f in flows)
+        y, m = start_at.year, start_at.month
+        candidates = [(y - 1, 12) if m == 1 else (y, m - 1), (y, m)]
+        months = []
+        for cy, cm in candidates:
+            ny, nm = (cy + 1, 1) if cm == 12 else (cy, cm + 1)
+            if datetime(ny, nm, s.rebate_day) > start_at:
+                months.append((cy, cm))
+        if not months:
+            return None
+        return date(*months[0], 1), first_day - timedelta(days=1), [f"{cy:04d}-{cm:02d}" for cy, cm in months]
+
+    def _load_prestart_fees(self, result: RefreshResult) -> None:
+        """每家月退制券商只查一次對帳單（成功後存起來）；失敗下次同步再試。"""
+        for src in self.sources:
+            if not isinstance(src, HistorySource) or self.storage.prestart_fees(src.name):
+                continue
+            plan = self.prestart_months(src.name)
+            if plan is None:
+                continue
+            start, end, months = plan
+            totals = dict.fromkeys(months, Decimal(0))
+            try:
+                if start <= end:
+                    for t in src.fetch_history(start, end):
+                        key = f"{t.traded_at:%Y-%m}"
+                        if key in totals:
+                            totals[key] += t.fee
+            except Exception as e:  # noqa: BLE001
+                result.warnings.append(f"{src.name} 查詢記帳前手續費失敗，待退折讓暫時少算，下次同步再補：{e}")
+                continue
+            self.storage.save_prestart_fees(src.name, totals)
+
     def _safe_end(self, broker: str, start: date, end: date, history: list[Trade], result: RefreshResult) -> date:
         """帳上有即時成交、對帳單卻沒有那天的資料（券商還沒產生），只定稿到前一天，避免把成交換成空白。"""
         history_days = {t.traded_at.date() for t in history}
@@ -261,7 +317,8 @@ class Tracker:
         existing = {f.flow_id: f for f in self.storage.list_cash_flows() if f.flow_id.startswith(AUTO_REBATE_PREFIX)}
         due: set[str] = set()
         pending: list[MonthlyRebate] = []
-        for r in monthly_rebates((t for t in trades if t.traded_at <= now), self._fees_for):
+        prestart = self.storage.prestart_fees()
+        for r in monthly_rebates((t for t in trades if t.traded_at <= now), self._fees_for, prestart):
             if r.pay_at > now:
                 pending.append(r)
                 continue
@@ -278,6 +335,7 @@ class Tracker:
     def _check_holdings(self, result: RefreshResult, run: bool) -> None:
         """有向券商查詢的那次才查庫存；每次都拿最近一次查到的庫存和最新帳本比對（匯入、手動輸入後立即反映）。"""
         if run:
+            self._fresh_positions = set()
             for src in self.sources:
                 if not isinstance(src, (HoldingsSource, PositionSource)):
                     continue
@@ -306,6 +364,7 @@ class Tracker:
             if positions is None:
                 return None
             self._positions[src.name] = positions
+            self._fresh_positions.add(src.name)
             return {p.symbol: p.quantity for p in positions}
         return src.fetch_holdings() if isinstance(src, HoldingsSource) else None
 
@@ -324,6 +383,19 @@ class Tracker:
                 cost = p.cost if missing == p.quantity else (p.cost * missing / p.quantity).quantize(Decimal("0.01"))
                 plans.append(OpeningPlan(broker, p.symbol, p.name, missing, cost, p.avg_price))
         return plans
+
+    def _auto_import_opening(self, result: RefreshResult, failed: set[str]) -> None:
+        """第一次查到某券商庫存時自動補期初持股。只用這次剛查到的庫存，且這家這次查成交沒失敗，
+        避免把沒抓到的今日成交當成期初。已有期初持股的券商不再自動補，之後的差異留給使用者判斷。"""
+        has_opening = {t.broker for t in self.storage.list_trades() if t.is_opening}
+        plans = [
+            p
+            for p in self.opening_plans()
+            if p.broker in self._fresh_positions and p.broker not in failed and p.broker not in has_opening
+        ]
+        if plans:
+            result.opening_imported = self.import_opening(plans)
+            self._check_holdings(result, run=False)
 
     def opening_time(self) -> datetime:
         """期初持股記在帳本最早一筆紀錄的時間（通常是期初本金），沒有紀錄時用現在。"""
