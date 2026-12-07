@@ -1,0 +1,89 @@
+"""SQLite 儲存測試：冪等寫入、Decimal 不失真、刪除限制、舊資料庫升級。"""
+
+import sqlite3
+from datetime import datetime
+from decimal import Decimal
+
+import pytest
+
+from mymoney.models import CashFlow, CashFlowKind, Side, Trade
+from mymoney.storage import SCHEMA_VERSION, Storage
+
+NOW = datetime(2026, 12, 7, 13, 30)
+
+
+def _trade(tid="A1", broker="taishin"):
+    return Trade(broker, tid, "2330", Side.BUY, 1, Decimal("1000.05"), Decimal("20"), Decimal("0"), NOW, True)
+
+
+def test_trades_idempotent_and_exact():
+    st = Storage(":memory:")
+    t = _trade()
+    assert st.add_trades([t, t], NOW) == [t]
+    assert st.add_trades([t], NOW) == []
+    assert st.list_trades() == [t]
+    assert st.list_trades(broker="kgi") == []
+
+
+def test_only_manual_trades_can_be_deleted():
+    st = Storage(":memory:")
+    st.add_trades([_trade("A1"), _trade("manual-x")], NOW)
+    with pytest.raises(ValueError):
+        st.delete_manual_trade("taishin", "A1")
+    assert st.delete_manual_trade("taishin", "manual-x")
+    assert [t.trade_id for t in st.list_trades()] == ["A1"]
+
+
+def test_cash_flows_add_delete_and_reject_non_positive():
+    st = Storage(":memory:")
+    f = CashFlow("f1", CashFlowKind.DIVIDEND, Decimal("123.5"), NOW, "股利")
+    assert st.add_cash_flow(f)
+    assert st.list_cash_flows() == [f]
+    with pytest.raises(ValueError):
+        st.add_cash_flow(CashFlow("f2", CashFlowKind.DEPOSIT, Decimal("0"), NOW))
+    assert st.delete_cash_flow("f1")
+    assert st.list_cash_flows() == []
+
+
+def test_upgrade_from_version_0(tmp_path):
+    """第一版資料庫：trades 沒有 fees_estimated，cash_flows 只允許入金／出金。"""
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE trades (broker TEXT NOT NULL, trade_id TEXT NOT NULL, symbol TEXT NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('BUY','SELL')), quantity INTEGER NOT NULL CHECK (quantity > 0),
+            price TEXT NOT NULL, fee TEXT NOT NULL, tax TEXT NOT NULL, traded_at TEXT NOT NULL,
+            recorded_at TEXT NOT NULL, PRIMARY KEY (broker, trade_id));
+        CREATE TABLE cash_flows (flow_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('DEPOSIT','WITHDRAW')), amount TEXT NOT NULL,
+            occurred_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
+        INSERT INTO trades VALUES ('kgi','T1','2330','BUY',1000,'500','20','0','2026-12-01T09:00:00','x');
+        INSERT INTO cash_flows VALUES ('f1','DEPOSIT','1000','2026-12-01T08:00:00','');
+    """)
+    conn.commit()
+    conn.close()
+
+    st = Storage(db)
+    assert st.schema_version == SCHEMA_VERSION
+    assert st.list_trades()[0].fees_estimated is False
+    assert st.list_cash_flows()[0].amount == Decimal("1000")
+    assert st.add_cash_flow(CashFlow("f2", CashFlowKind.DIVIDEND, Decimal("5"), NOW))
+    st.close()
+    assert Storage(db).schema_version == SCHEMA_VERSION  # 再開一次不會重跑升級
+
+
+def test_equity_history_since(tmp_path):
+    from mymoney.models import PortfolioSnapshot
+
+    st = Storage(tmp_path / "h.db")
+    for minute in (0, 10):
+        st.save_snapshot(PortfolioSnapshot(NOW.replace(minute=minute), Decimal(1), Decimal(1), (), Decimal(0)))
+    assert len(st.equity_history()) == 2
+    assert len(st.equity_history(since=NOW.replace(minute=5))) == 1
+    assert st.latest_snapshot_time() == NOW.replace(minute=10)
+
+
+def test_fee_rebate_kind_after_upgrade(tmp_path):
+    st = Storage(tmp_path / "r.db")
+    assert st.add_cash_flow(CashFlow("r1", CashFlowKind.FEE_REBATE, Decimal("1026"), NOW, "11 月退佣"))
+    assert st.list_cash_flows()[0].kind is CashFlowKind.FEE_REBATE

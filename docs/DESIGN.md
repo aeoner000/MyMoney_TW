@@ -1,0 +1,185 @@
+# 設計說明
+
+本文件說明系統怎麼算、資料怎麼存、券商欄位怎麼對應，以及哪些地方還需要用真實帳號確認。
+安裝與操作見 [安裝與使用](SETUP.md)。
+
+## 1. 架構
+
+```
+成交來源（brokers/）                 報價來源（quotes/）
+ 台新 今日成交明細 ──┐                證交所公開報價 twse ─┐
+ 凱基 ExecReport ────┼─ fetch_new_trades()               ├─ fetch_quotes()
+ 模擬 mock ──────────┘                模擬 mock ──────────┘
+                     │                         │
+                     ▼                         ▼
+              service.Tracker.refresh(force)
+               到了查詢間隔（預設每小時）或按「立即更新」才做 1、2、3、5 的外部查詢，
+               其他時候只用資料庫與上次報價重算：
+               1. 對帳單定稿：開始記帳後到昨天還沒定稿的日子，用對帳單取代即時成交
+               2. 各來源取今日成交 → storage 寫入（依成交序號去重）
+               3. 對持有中的股票取報價（失敗沿用上次報價）
+               4. ledger.build_snapshot() 算本金快照；每分鐘最多記一筆本金走勢
+               5. 向券商查庫存；每次都用最近查到的庫存和最新帳本對帳
+                     │
+                     ▼
+              dashboard/app.py（Streamlit 畫面；手動輸入也寫進同一個 storage）
+```
+
+| 模組 | 職責 | 不負責 |
+|---|---|---|
+| `models.py` | 資料格式 | 計算、存取 |
+| `ledger.py` | 純計算：本金、剩餘資金、持股、損益 | 連網、資料庫 |
+| `fees.py` | 手續費與證交稅估算 | 判斷是否當沖 |
+| `storage.py` | SQLite 讀寫、資料表升級 | 計算 |
+| `service.py` | 串起來源、儲存、計算；錯誤轉成警告 | 畫面 |
+| `brokers/*` | 把券商資料轉成 `Trade`；可選擇提供庫存、對帳單 | 下單（禁止） |
+| `quotes/*` | 把報價轉成 `Quote` | — |
+| `manual.py` | 手動輸入的檢查 | — |
+| `dashboard/app.py` | 顯示與輸入 | 計算規則（一律呼叫上面的模組） |
+
+## 2. 核心規則
+
+1. **只讀**：只呼叫登入、查詢、回報、登出；任何下單、改單、刪單都不可加入。
+2. **金額用 `Decimal`**：資料庫以文字存，避免浮點誤差。
+3. **不用未來資料**：快照只用 `as_of` 當下或之前的本金異動、成交、報價。報價時間若因時鐘誤差晚於本機時間，取本機時間。
+4. **不重複記帳**：成交以（券商, 成交序號）為唯一鍵，重複同步只寫一次。
+5. **錯誤隔離**：單一券商或報價失敗只顯示警告，其他功能照常；帳本不合理（超賣）時顯示錯誤但不當機。
+6. **設定注入**：路徑、帳密、費率都由 `.env`／環境變數提供；帳密欄位不會出現在印出的設定。
+
+## 3. 計算方式
+
+| 項目 | 算法 |
+|---|---|
+| 投入本金 | 投入本金合計 − 提出本金合計（現金股利、手續費退佣不算） |
+| 剩餘資金 | 投入 − 提出 + 現金股利 + 已收退佣 − 每筆買進（價金 + 手續費）+ 每筆賣出（價金 − 手續費 − 證交稅） |
+| 手續費折讓（月退） | 每月記錄的手續費合計 ×（1 − 折扣），元以下捨去。未到退回日：算「待退手續費折讓」，加進本金價值、不加進剩餘資金；到退回日：自動記成本金異動（編號 `auto-rebate-券商-YYYY-MM`）轉入剩餘資金。成交增刪時重算 |
+| 平均成本 | 買進時：（原成本 + 價金 + 手續費）÷ 新股數；賣出不改變均價；全部賣光後歸零 |
+| 已實現損益 | 賣出淨收 − 賣出股數 × 平均成本 |
+| 持股市值 | 股數 × 最新報價；**取不到報價時用成本**，避免總值突然掉下來（畫面會提示） |
+| 未實現損益 | 市值 − 成本 |
+| 目前本金價值（實際本金） | 剩餘資金 + 持股市值 + 待退手續費折讓 |
+| 總報酬 | 本金價值 − 投入本金（報酬率 = 總報酬 ÷ 投入本金） |
+| 配股 | 以價格 0 的買進記錄：股數增加、總成本不變，均價自動下降 |
+| 期初持股 | 券商庫存 − 帳本股數的差額，以券商總成本（按股數比例）記成一筆買進，同時記一筆等額投入本金：剩餘資金不變、投入本金增加持股成本。時間 = 帳本最早一筆紀錄。手續費不算進月退。成交與本金在同一個資料庫交易寫入、一起刪除；寫入前依最新帳本重算差額，不會重複匯入 |
+| 同一時間的買賣 | 先算買進再算賣出（手動輸入時間相同時不會誤判超賣） |
+
+## 4. 手續費與證交稅
+
+券商 API 沒提供逐筆手續費與稅時，依下表估算，並在成交紀錄標示「估算」。實際金額以券商對帳單為準；
+手動輸入時可勾選自填。
+
+| 項目 | 規則 | 設定 |
+|---|---|---|
+| 手續費（日扣） | 價金 × 0.1425% × 折扣，元以下捨去 | `<券商>_FEE_DISCOUNT`、`<券商>_FEE_REBATE=daily` |
+| 手續費（月退） | 成交時記全額：價金 × 0.1425%；隔月退回日自動記「手續費退佣」＝當月手續費合計 ×（1 − 折扣），元以下捨去 | `<券商>_FEE_REBATE=monthly`、`<券商>_FEE_REBATE_DAY` |
+| 最低手續費 | 整股 20 元；零股（未滿 1000 股）1 元 | `MYMONEY_MIN_FEE`、`MYMONEY_MIN_FEE_ODD` |
+| 股票證交稅（賣出） | 0.3%，元以下捨去 | — |
+| 現股當沖證交稅（賣出） | 0.15%（只在手動輸入勾選時使用；API 成交不自動判斷當沖） | — |
+| ETF 證交稅（代號 00 開頭） | 0.1% | — |
+| 債券 ETF（00 開頭、B 結尾） | 停徵期間 0 | `MYMONEY_BOND_ETF_TAX` |
+| 價格 0（配股） | 不收手續費與稅 | — |
+
+稅率與減徵期限會隨法規變動，變動時改 `fees.py` 的 `FeeSchedule` 或對應設定。
+
+## 5. 資料表（SQLite）
+
+| 資料表 | 內容 | 唯一鍵 |
+|---|---|---|
+| `trades` | 成交：券商、成交序號、代號、買賣、股數、價格、手續費、稅、成交時間、寫入時間、`fees_estimated` | （broker, trade_id） |
+| `cash_flows` | 本金異動：`DEPOSIT` 投入、`WITHDRAW` 提出、`DIVIDEND` 現金股利、`FEE_REBATE` 手續費退佣 | flow_id |
+| `equity_history` | 本金走勢：時間、投入本金、剩餘資金、持股市值、本金價值 | as_of |
+| `sync_state` | 各券商已用對帳單定稿到哪一天（`finalized_through`，含當天） | broker |
+
+- 資料表版本記在 `PRAGMA user_version`（目前 3）。改資料表時在 `storage.py` 的 `_MIGRATIONS` 加一步；每步在同一個交易中執行，失敗整步回滾。
+- v0 → v1：`trades` 加 `fees_estimated`；`cash_flows` 允許 `DIVIDEND`。
+- v1 → v2：`cash_flows` 允許 `FEE_REBATE`。
+- v2 → v3：新增 `sync_state`。
+- 定稿（`Storage.replace_history`）在同一個交易裡：刪除範圍內這家券商的 API 成交（不含 `manual-`、`opening-`）→
+  寫入對帳單成交 → 更新 `sync_state`；任一步失敗整筆回滾。
+
+### 成交序號規則
+
+| 來源 | 成交序號 | 說明 |
+|---|---|---|
+| 凱基 | `交易日-委託書號-市場成交序號`（`TradeDate-OrderNo-MarketNo`） | 每次查詢都回傳當日全部成交，靠序號去重 |
+| 台新對帳單 | `交易日-委託書號-F成交編號`（`filled_date-order_no-Ffilled_no`） | 實測不重複 |
+| 凱基對帳單 | `交易日-TERMSEQNO-買賣別流水號`（例如 `…-B1`） | 同一委託可能多筆（當沖），依出現順序編流水號；重查順序相同 |
+| 台新 | `交易日-委託書號-累計成交股數` | 明細沒有逐筆序號：依委託加總股數與金額，和已記錄的部分相減，差額才是新成交（價格 = 新增金額 ÷ 新增股數）；不論回傳逐筆或彙總都不會重複 |
+| 手動 | `manual-` + 隨機碼 | 可從畫面刪除 |
+| 期初持股 | `opening-股票代號-序號`；對應投入本金編號 `opening-券商-股票代號-序號` | 可從畫面刪除（連同投入本金） |
+| 模擬 | `日期-M001` 等 | 示範用 |
+
+台新重新啟動時，會用資料庫中已記錄的台新成交還原各委託的累計股數與金額，避免重算成新成交。
+
+## 6. 券商欄位對照
+
+### 凱基 KGI SUPER PY（2026-12-07 讀官方文件）
+
+| 用途 | 呼叫 | 使用欄位 |
+|---|---|---|
+| 登入／登出 | `kgisuperpy.login(person_id, person_pwd, simulation)`、`api.logout()` | — |
+| 選帳號（2026-12-07 正式環境實測） | `api.show_account()` → `api.set_Account(帳號)`，之後才有 `api.Account` | `account`、`account_flag`（「證券」）、`broker_id` |
+| 今日成交 | `api.Account.ExecReport()` | `StockID`、`Side`（B/S）、`DealQty`、`OrdLot`、`Price`、`TradeDate`、`ReportTime`（HHMMSS）、`OrderNo`、`MarketNo`、`OrdClass` |
+| 庫存 | `api.Account.Inventory(FType="D")` | `STOCK`、`RQTY`（今日剩餘股數）、`OTYPE`（0 現股） |
+| 對帳單（定稿用，2026-12-07 實測） | `api.Account.BalanceStatement(FType="D", StartDate, EndDate)`（日期 `YYYYMMDD`） | `TradeDate`、`TERMSEQNO`、`Descript`（現股買進／賣出、零股買進／賣出、現買當沖、現賣當沖；「現股當沖」是損益彙總，略過）、`Symbol`、`QTY`（股）、`AMT`、`FEE`、`TAX`、`ordClass`（0 現股）。買進 `NETAMT` = −(AMT+FEE)、賣出 = AMT−FEE−TAX |
+
+- 只處理 `OrdClass = 0`（現股）；其他類別（融資融券、當沖、自營）略過並在畫面提示。
+- 未使用但可擴充：`Account.SettleAmt`（交割金額，可用來核對剩餘資金）、`Account.RealizePL`、`Quote.subscribe_tick`（即時報價推送）。
+
+### 台新 taishin_sdk 1.0.2（2026-12-07 讀官方文件並檢查實際安裝的函式簽名）
+
+| 用途 | 呼叫 | 使用欄位 |
+|---|---|---|
+| 登入 | `TaishinSDK().login(personal_id, pass, cert_path, cert_pass=None)` → 帳號清單 | `account`、`account_type`（`stk`） |
+| 今日成交 | `sdk.stock.get_filled_detail(account)` | `order_no`、`symbol`、`buy_sell`（Buy/Sell）、`filled_qty`（股）、`filled_price`、`filled_date` |
+| 對帳單（定稿用，2026-12-07 實測） | `sdk.accounting.account_statment(account, from, to)`（日期 `YYYYMMDD`） | `filled_records[]`：`filled_date`、`order_no`、`filled_no`、`symbol`、`buy_sell`（B/S）、`order_type`（0 現股）、`filled_qty`（股）、`filled_amount`、`fee`、`tax`。買進 `net_amount` = −(金額+手續費)、賣出 = 金額−手續費−稅 |
+| 庫存 | `sdk.accounting.inventories(account)` | `position_summaries[]`：`symbol`、`symbol_name`、`order_type`（0 現股）、`current_quantity`（股）、`cost`（= `amount` 成交金額 + `fee` 手續費）、`average_filled_price`（2026-12-07 正式環境實測） |
+
+- 新版 SDK 沒有模擬環境；回傳值可能包成 `{is_success, data, message}`，`unwrap()` 兩種都接受。
+- 本系統不呼叫 SDK 的 `place_order`、`modify_price`、`modify_volume`、`register_api_auth`。
+- 未使用但可擴充：`accounting.account_statment(account, from, to)`（對帳單，含實際手續費、交易稅、成交序號，
+  可用來補抓歷史成交與校正估算費用）、`set_on_filled()` + `connect_websocket()`（成交主動回報）、
+  `accounting.bank_balance()`（交割戶餘額，可核對剩餘資金）、`init_realtime()`（富果行情）。
+
+## 7. 報價來源：證交所基本市況報導
+
+- 網址：`https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_2330.tw|otc_2330.tw&json=1&delay=0`
+- 每檔同時查上市（`tse_`）與上櫃（`otc_`），不存在的那個會回傳空代號而被忽略；每次最多 40 檔。
+- 價格優先順序：最新成交價 `z` → 最佳買價 `b` 第一檔 → 昨收 `y`。
+- 2026-12-07 實測：2330、6488（上櫃）、0050、00679B 均取得價格；不存在的 9999 被略過。
+- 這不是正式 API：太頻繁會被暫時封鎖，所以更新間隔下限是 5 秒；之後也可改用券商推送報價。
+
+## 待實測確認
+
+以下是官方文件沒寫清楚、目前用合理假設處理的地方。**第一次用正式帳號時，請用「對帳」分頁確認**；
+不符時只需改表中列出的函式。
+
+| # | 項目 | 目前假設 | 確認方法 | 要改的地方 |
+|---|---|---|---|---|
+| 1 | 凱基 `DealQty` 單位 | 整股為「張」、零股為「股」 | 買 1 張後對帳：帳本 1000 股＝券商庫存 | `kgi.py` `deal_shares()` |
+| 2 | 凱基 `ExecReport` 是逐筆成交還是委託彙總 | 逐筆成交，`MarketNo` 每筆不同 | 一筆委託分兩次成交時，成交紀錄應有兩筆且總股數正確 | `kgi.py` `row_to_trade()` |
+| 3 | 凱基 `ExecReport`／`Inventory` 回傳型別 | DataFrame 或 list[dict] 皆可 | **已確認（2026-12-07）**：正式環境回傳 DataFrame，欄位名稱與上表一致 | `kgi.py` `rows_of()` |
+| 4 | 凱基 `Inventory` 的 `RQTY` 單位 | 股 | 對帳 | `kgi.py` `holdings_from_inventory()` |
+| 5 | 台新 `get_filled_detail` 是逐筆成交還是委託彙總 | 兩者皆可（依委託加總後取差額） | 分批成交時成交紀錄總股數正確 | — |
+| 6 | 台新查詢回傳是否包成 `is_success/data` | 兩者皆可 | 連線檢查輸出 | `taishin.py` `unwrap()` |
+| 7 | 台新 `buy_sell` 的值 | `Buy`／`Sell`（字串或列舉） | 連線檢查輸出；無法辨識時畫面提示略過 | `taishin.py` `parse_side()` |
+| 8 | 台新庫存 `current_quantity` 單位、`order_type` 現股代碼 | 股；`0` 為現股 | **已確認（2026-12-07）**：3 檔持股的成交金額 ≈ 均價 × 股數，單位為股；`order_type` 皆為 0 | `taishin.py` `positions_from_inventories()` |
+| 9 | 台新 `filled_date` 格式 | `YYYYMMDD` | 連線檢查輸出 | `taishin.py` `fill_row()` |
+| 10 | 台新多帳號時 `account` 欄位格式 | 分公司代碼＋帳號（例：`592v980000`） | `--show-values` 自行查看 | `.env` `TAISHIN_ACCOUNT` |
+
+## 8. 限制
+
+- 只支援**現股**；融資、融券、現股當沖先賣、複委託不在範圍（凱基會略過並提示；台新請勿用本系統追蹤這些交易）。
+- 除權息不會自動處理：現金股利、配股請手動輸入。
+- API 成交的手續費與稅是估算值；當沖減半稅率不會自動套用。
+- 台新成交時間是「查詢時發現這筆成交的時間」（今日成交明細沒有逐筆成交時間）。
+- 兩家都只查「今日成交」：儀表板沒開的那天的成交不會自動補進來，需手動輸入（日後可用台新對帳單補抓）。
+- 時間一律是本機時間（台灣時間），沒有時區資訊。
+- 證交所公開報價不是正式 API，可能隨時變更格式或限制存取。
+
+## 9. 擴充方式
+
+- **新券商**：在 `mymoney/brokers/` 新增一個類別，實作 `name` 與 `fetch_new_trades()`（可選 `fetch_positions()`（含成本，可匯入期初持股）或 `fetch_holdings()`（只有股數，只能對帳）、`close()`），
+  在 `brokers/__init__.py` 的 `create_trade_source()` 註冊，並寫對應測試（用假的 SDK 物件，不連真實帳號）。
+- **新報價來源**：在 `mymoney/quotes/` 實作 `fetch_quotes()`，在 `quotes/__init__.py` 註冊。
+- **改資料表**：在 `storage.py` 的 `_MIGRATIONS` 新增一步，並在 `tests/test_storage.py` 加升級測試。

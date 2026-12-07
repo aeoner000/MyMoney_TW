@@ -13,6 +13,8 @@ build/
 *.p12
 *.pem
 secrets/
+# 台新 MasterTradePy wheel 等券商提供的安裝檔
+vendor/
 
 # 實際交易資料（不得提交）
 data/
@@ -21,3 +23,9 @@ data/
 *.sqlite3
 log/
 logs/
+# 券商 SDK 自己寫的 log 可能含身分證字號
+*.log
+*.log.*
+
+# 凱基 SDK 登入時下載到工作目錄的錯誤訊息表
+errMsg.ini

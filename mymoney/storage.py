@@ -1,16 +1,30 @@
-"""SQLite 儲存：入金、成交、本金價值歷史。金額以文字存 Decimal，避免浮點誤差。"""
+"""SQLite 儲存：本金異動、成交、本金價值歷史。
+
+金額以文字存 Decimal，避免浮點誤差。資料表版本記在 PRAGMA user_version，
+改資料表時在 _MIGRATIONS 加一步，舊資料庫開啟時會自動升級。
+"""
 
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from mymoney.models import CashFlow, CashFlowKind, PortfolioSnapshot, Side, Trade
+from mymoney.models import (
+    MANUAL_ID_PREFIX,
+    OPENING_ID_PREFIX,
+    CashFlow,
+    CashFlowKind,
+    PortfolioSnapshot,
+    Side,
+    Trade,
+    opening_flow_id,
+)
 
-_SCHEMA = """
+_BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
     broker      TEXT NOT NULL,
     trade_id    TEXT NOT NULL,
@@ -26,7 +40,7 @@ CREATE TABLE IF NOT EXISTS trades (
 );
 CREATE TABLE IF NOT EXISTS cash_flows (
     flow_id     TEXT PRIMARY KEY,
-    kind        TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW')),
+    kind        TEXT NOT NULL,
     amount      TEXT NOT NULL,
     occurred_at TEXT NOT NULL,
     note        TEXT NOT NULL DEFAULT ''
@@ -40,94 +54,264 @@ CREATE TABLE IF NOT EXISTS equity_history (
 );
 """
 
+# 第 N 個元素把資料庫從版本 N 升到 N+1；每步是一組在同一個交易內執行的 SQL
+_MIGRATIONS: list[list[str]] = [
+    # v0 → v1：成交加「手續費是否為估算」；本金異動拿掉只允許入金／出金的限制（加入股利）
+    [
+        "ALTER TABLE trades ADD COLUMN fees_estimated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE cash_flows RENAME TO cash_flows_v0",
+        """CREATE TABLE cash_flows (
+            flow_id     TEXT PRIMARY KEY,
+            kind        TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW', 'DIVIDEND')),
+            amount      TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            note        TEXT NOT NULL DEFAULT ''
+        )""",
+        "INSERT INTO cash_flows SELECT flow_id, kind, amount, occurred_at, note FROM cash_flows_v0",
+        "DROP TABLE cash_flows_v0",
+    ],
+    # v1 → v2：本金異動加「手續費退佣」FEE_REBATE
+    [
+        "ALTER TABLE cash_flows RENAME TO cash_flows_v1",
+        """CREATE TABLE cash_flows (
+            flow_id     TEXT PRIMARY KEY,
+            kind        TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW', 'DIVIDEND', 'FEE_REBATE')),
+            amount      TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            note        TEXT NOT NULL DEFAULT ''
+        )""",
+        "INSERT INTO cash_flows SELECT flow_id, kind, amount, occurred_at, note FROM cash_flows_v1",
+        "DROP TABLE cash_flows_v1",
+    ],
+    # v2 → v3：記錄各券商已用對帳單定稿到哪一天
+    [
+        """CREATE TABLE sync_state (
+            broker            TEXT PRIMARY KEY,
+            finalized_through TEXT NOT NULL
+        )""",
+    ],
+]
+SCHEMA_VERSION = len(_MIGRATIONS)
+
+_TRADE_COLUMNS = "broker, trade_id, symbol, side, quantity, price, fee, tax, traded_at, fees_estimated"
+
 
 class Storage:
     def __init__(self, db_path: str | Path) -> None:
         if str(db_path) != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()  # Streamlit 會從不同執行緒呼叫
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self._conn.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        with self._lock:
+            self._conn.executescript(_BASE_SCHEMA)  # v0 的資料表；已存在就略過
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            for target, step in enumerate(_MIGRATIONS[version:], start=version + 1):
+                # 每一步單獨一個交易，失敗就整步回滾（sqlite3 不會自動替 ALTER 開交易，所以明確 BEGIN）
+                self._conn.execute("BEGIN")
+                try:
+                    for sql in step:
+                        self._conn.execute(sql)
+                    self._conn.execute(f"PRAGMA user_version = {target}")
+                except BaseException:
+                    self._conn.rollback()
+                    raise
+                self._conn.commit()
+
+    @property
+    def schema_version(self) -> int:
+        return self._conn.execute("PRAGMA user_version").fetchone()[0]
 
     def close(self) -> None:
         self._conn.close()
 
     # ---- 成交 ----
-    def add_trades(self, trades: Iterable[Trade], recorded_at: datetime) -> int:
-        """寫入成交；同一券商同一成交序號只寫一次（冪等）。回傳新增筆數。"""
-        before = self._conn.total_changes
-        with self._conn:
-            self._conn.executemany(
-                "INSERT OR IGNORE INTO trades VALUES (?,?,?,?,?,?,?,?,?,?)",
-                [
-                    (
-                        t.broker, t.trade_id, t.symbol, t.side.value, t.quantity,
-                        str(t.price), str(t.fee), str(t.tax),
-                        t.traded_at.isoformat(), recorded_at.isoformat(),
-                    )
-                    for t in trades
-                ],
-            )
-        return self._conn.total_changes - before
+    def add_trades(self, trades: Iterable[Trade], recorded_at: datetime) -> list[Trade]:
+        """寫入成交；同一券商同一成交序號只寫一次（冪等）。回傳真正新增的成交。"""
+        with self._lock, self._conn:
+            return [t for t in trades if self._insert_trade(t, recorded_at)]
 
-    def list_trades(self) -> list[Trade]:
-        rows = self._conn.execute(
-            "SELECT broker, trade_id, symbol, side, quantity, price, fee, tax, traded_at "
-            "FROM trades ORDER BY traded_at, broker, trade_id"
-        ).fetchall()
-        return [
-            Trade(
-                broker=r[0], trade_id=r[1], symbol=r[2], side=Side(r[3]), quantity=r[4],
-                price=Decimal(r[5]), fee=Decimal(r[6]), tax=Decimal(r[7]),
-                traded_at=datetime.fromisoformat(r[8]),
-            )
-            for r in rows
-        ]
-
-    def latest_trade_time(self, broker: str) -> datetime | None:
-        row = self._conn.execute(
-            "SELECT MAX(traded_at) FROM trades WHERE broker = ?", (broker,)
-        ).fetchone()
-        return datetime.fromisoformat(row[0]) if row and row[0] else None
-
-    # ---- 入金／出金 ----
-    def add_cash_flow(self, flow: CashFlow) -> bool:
-        if flow.amount <= 0:
-            raise ValueError("金額必須為正數，方向由 DEPOSIT／WITHDRAW 決定")
-        with self._conn:
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO cash_flows VALUES (?,?,?,?,?)",
-                (flow.flow_id, flow.kind.value, str(flow.amount),
-                 flow.occurred_at.isoformat(), flow.note),
-            )
+    def _insert_trade(self, t: Trade, recorded_at: datetime) -> bool:
+        cur = self._conn.execute(
+            f"INSERT OR IGNORE INTO trades ({_TRADE_COLUMNS}, recorded_at) "  # noqa: S608 — 欄位為常數
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                t.broker,
+                t.trade_id,
+                t.symbol,
+                t.side.value,
+                t.quantity,
+                str(t.price),
+                str(t.fee),
+                str(t.tax),
+                t.traded_at.isoformat(),
+                int(t.fees_estimated),
+                recorded_at.isoformat(),
+            ),
+        )
         return cur.rowcount == 1
 
-    def list_cash_flows(self) -> list[CashFlow]:
-        rows = self._conn.execute(
-            "SELECT flow_id, kind, amount, occurred_at, note FROM cash_flows ORDER BY occurred_at"
-        ).fetchall()
+    def _insert_cash_flow(self, flow: CashFlow, replace: bool = False) -> bool:
+        if flow.amount <= 0:
+            raise ValueError("金額必須為正數，方向由類型決定")
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        cur = self._conn.execute(
+            f"{verb} INTO cash_flows VALUES (?,?,?,?,?)",  # verb 只有兩種常數
+            (flow.flow_id, flow.kind.value, str(flow.amount), flow.occurred_at.isoformat(), flow.note),
+        )
+        return cur.rowcount == 1
+
+    # ---- 對帳單定稿 ----
+    def finalized_through(self, broker: str) -> date | None:
+        """這家券商已用對帳單定稿到哪一天（含）；從未定稿回傳 None。"""
+        with self._lock:
+            row = self._conn.execute("SELECT finalized_through FROM sync_state WHERE broker = ?", (broker,)).fetchone()
+        return date.fromisoformat(row[0]) if row else None
+
+    def replace_history(
+        self, broker: str, start: date, end: date, trades: Iterable[Trade], recorded_at: datetime
+    ) -> int:
+        """用對帳單取代 start～end（含）這家券商的 API 成交，並記錄定稿日；同一個交易完成，失敗整筆回滾。
+
+        手動輸入與期初持股不會被刪。回傳寫入的成交筆數。
+        """
+        rows = list(trades)
+        bad = [t for t in rows if t.broker != broker or not start <= t.traded_at.date() <= end]
+        if bad:
+            raise ValueError(f"對帳單成交不在 {start}～{end} 或券商不符：{bad[0].trade_id}")
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM trades WHERE broker = ? AND traded_at >= ? AND traded_at < ? "
+                "AND trade_id NOT LIKE ? AND trade_id NOT LIKE ?",
+                (
+                    broker,
+                    start.isoformat(),
+                    (end + timedelta(days=1)).isoformat(),
+                    f"{MANUAL_ID_PREFIX}%",
+                    f"{OPENING_ID_PREFIX}%",
+                ),
+            )
+            written = sum(self._insert_trade(t, recorded_at) for t in rows)
+            self._conn.execute("INSERT OR REPLACE INTO sync_state VALUES (?, ?)", (broker, end.isoformat()))
+        return written
+
+    # ---- 期初持股 ----
+    def add_opening(self, trade: Trade, recorded_at: datetime) -> bool:
+        """期初持股：成交與等額「投入本金」同一個交易寫入，剩餘資金不變。已存在則不重複寫，回傳 False。"""
+        if not trade.is_opening or trade.side is not Side.BUY:
+            raise ValueError("期初持股必須是 opening- 開頭的買進")
+        flow = CashFlow(
+            opening_flow_id(trade.broker, trade.trade_id),
+            CashFlowKind.DEPOSIT,
+            -trade.cash_change,
+            trade.traded_at,
+            f"期初持股 {trade.symbol} {trade.quantity:,} 股（以券商成本轉入）",
+        )
+        with self._lock, self._conn:
+            if not self._insert_trade(trade, recorded_at):
+                return False
+            if not self._insert_cash_flow(flow):
+                raise ValueError(f"本金異動編號已存在：{flow.flow_id}")  # 讓整筆回滾
+        return True
+
+    def delete_opening(self, broker: str, trade_id: str) -> bool:
+        """刪除期初持股，連同對應的投入本金一起刪。"""
+        if not trade_id.startswith(OPENING_ID_PREFIX):
+            raise ValueError("只能刪除期初持股")
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM trades WHERE broker = ? AND trade_id = ?", (broker, trade_id))
+            self._conn.execute("DELETE FROM cash_flows WHERE flow_id = ?", (opening_flow_id(broker, trade_id),))
+        return cur.rowcount == 1
+
+    def list_trades(self, broker: str | None = None) -> list[Trade]:
+        sql = f"SELECT {_TRADE_COLUMNS} FROM trades"  # noqa: S608 — 欄位為常數
+        args: tuple[str, ...] = ()
+        if broker is not None:
+            sql += " WHERE broker = ?"
+            args = (broker,)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY traded_at, broker, trade_id", args).fetchall()
         return [
-            CashFlow(
-                flow_id=r[0], kind=CashFlowKind(r[1]), amount=Decimal(r[2]),
-                occurred_at=datetime.fromisoformat(r[3]), note=r[4],
+            Trade(
+                broker=r[0],
+                trade_id=r[1],
+                symbol=r[2],
+                side=Side(r[3]),
+                quantity=r[4],
+                price=Decimal(r[5]),
+                fee=Decimal(r[6]),
+                tax=Decimal(r[7]),
+                traded_at=datetime.fromisoformat(r[8]),
+                fees_estimated=bool(r[9]),
             )
             for r in rows
         ]
+
+    def delete_manual_trade(self, broker: str, trade_id: str) -> bool:
+        """只能刪手動輸入的成交；券商同步來的成交下次同步又會回來，刪了沒有意義。"""
+        if not trade_id.startswith("manual-"):
+            raise ValueError("只能刪除手動輸入的成交")
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM trades WHERE broker = ? AND trade_id = ?", (broker, trade_id))
+        return cur.rowcount == 1
+
+    # ---- 本金異動 ----
+    def add_cash_flow(self, flow: CashFlow) -> bool:
+        with self._lock, self._conn:
+            return self._insert_cash_flow(flow)
+
+    def list_cash_flows(self) -> list[CashFlow]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT flow_id, kind, amount, occurred_at, note FROM cash_flows ORDER BY occurred_at"
+            ).fetchall()
+        return [
+            CashFlow(
+                flow_id=r[0],
+                kind=CashFlowKind(r[1]),
+                amount=Decimal(r[2]),
+                occurred_at=datetime.fromisoformat(r[3]),
+                note=r[4],
+            )
+            for r in rows
+        ]
+
+    def upsert_cash_flow(self, flow: CashFlow) -> None:
+        """新增或覆寫（給系統自動產生、會隨成交重算的紀錄使用，例如自動退佣）。"""
+        with self._lock, self._conn:
+            self._insert_cash_flow(flow, replace=True)
+
+    def delete_cash_flow(self, flow_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM cash_flows WHERE flow_id = ?", (flow_id,))
+        return cur.rowcount == 1
 
     # ---- 本金價值歷史 ----
     def save_snapshot(self, s: PortfolioSnapshot) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR REPLACE INTO equity_history VALUES (?,?,?,?,?)",
-                (s.as_of.isoformat(), str(s.net_deposit), str(s.cash),
-                 str(s.market_value), str(s.total_equity)),
+                (s.as_of.isoformat(), str(s.net_deposit), str(s.cash), str(s.market_value), str(s.total_equity)),
             )
 
-    def equity_history(self) -> list[tuple[datetime, Decimal, Decimal, Decimal, Decimal]]:
-        rows = self._conn.execute(
-            "SELECT as_of, net_deposit, cash, market_value, total_equity "
-            "FROM equity_history ORDER BY as_of"
-        ).fetchall()
+    def latest_snapshot_time(self) -> datetime | None:
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(as_of) FROM equity_history").fetchone()
+        return datetime.fromisoformat(row[0]) if row and row[0] else None
+
+    def equity_history(
+        self, since: datetime | None = None
+    ) -> list[tuple[datetime, Decimal, Decimal, Decimal, Decimal]]:
+        """回傳（時間, 投入本金, 剩餘資金, 持股市值, 本金價值）。"""
+        sql = "SELECT as_of, net_deposit, cash, market_value, total_equity FROM equity_history"
+        args: tuple[str, ...] = ()
+        if since is not None:
+            sql += " WHERE as_of >= ?"
+            args = (since.isoformat(),)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY as_of", args).fetchall()
         return [
-            (datetime.fromisoformat(r[0]), Decimal(r[1]), Decimal(r[2]), Decimal(r[3]), Decimal(r[4]))
-            for r in rows
+            (datetime.fromisoformat(r[0]), Decimal(r[1]), Decimal(r[2]), Decimal(r[3]), Decimal(r[4])) for r in rows
         ]

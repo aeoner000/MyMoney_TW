@@ -1,27 +1,359 @@
-"""同步流程：從券商拉成交寫入資料庫 → 取報價 → 算出本金價值並記錄。"""
+"""同步流程：向各券商取成交寫入資料庫 → 取報價 → 算本金價值 → 記錄歷史 → 與券商庫存對帳。
+
+每次 refresh() 都可以重複呼叫：成交依（券商, 成交序號）去重，不會重複記帳。
+單一來源出錯只會變成警告，不會讓整個畫面停掉。
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+from decimal import ROUND_DOWN, Decimal
 
-from mymoney.brokers.base import BrokerClient
-from mymoney.ledger import build_snapshot
-from mymoney.models import PortfolioSnapshot
+from mymoney.brokers import (
+    Closeable,
+    HistorySource,
+    HoldingsSource,
+    PositionSource,
+    TradeSource,
+    create_trade_source,
+)
+from mymoney.config import Settings
+from mymoney.fees import DEFAULT_FEES, FeeSchedule
+from mymoney.ledger import LedgerError, MonthlyRebate, build_snapshot, holdings_by_symbol, monthly_rebates
+from mymoney.models import (
+    AUTO_REBATE_PREFIX,
+    OPENING_ID_PREFIX,
+    BrokerPosition,
+    CashFlow,
+    CashFlowKind,
+    PortfolioSnapshot,
+    Quote,
+    Side,
+    Trade,
+)
+from mymoney.quotes import QuoteSource, create_quote_source
 from mymoney.storage import Storage
 
 
-def refresh(broker: BrokerClient, storage: Storage, now: datetime | None = None) -> tuple[int, PortfolioSnapshot]:
-    """執行一次同步；回傳（新增成交筆數, 最新快照）。可重複呼叫，成交不會重複寫入。"""
-    started = now or datetime.now()
-    new_count = storage.add_trades(
-        broker.fetch_trades(since=storage.latest_trade_time(broker.name)), recorded_at=started
-    )
-    trades = storage.list_trades()
-    cash_flows = storage.list_cash_flows()
-    held = build_snapshot(cash_flows, trades, {}, started).positions
-    quotes = broker.fetch_quotes(p.symbol for p in held)
-    # 快照時間取在報價之後，剛抓到的報價才不會被當成「未來資料」排除
-    as_of = now or datetime.now()
-    snapshot = build_snapshot(cash_flows, trades, quotes, as_of)
-    storage.save_snapshot(snapshot)
-    return new_count, snapshot
+@dataclass(frozen=True, slots=True)
+class HoldingsDiff:
+    broker: str
+    symbol: str
+    ledger_qty: int  # 帳本算出的股數
+    broker_qty: int  # 券商庫存股數
+
+
+@dataclass(frozen=True, slots=True)
+class OpeningPlan:
+    """要從券商庫存補進帳本的期初持股：券商庫存比帳本多出的股數，成本依券商均價按比例計算。"""
+
+    broker: str
+    symbol: str
+    name: str
+    quantity: int
+    cost: Decimal  # 含買進手續費
+    avg_price: Decimal
+
+    def to_trade(self, trade_id: str, at: datetime) -> Trade:
+        price = self.avg_price
+        fee = self.cost - price * self.quantity  # 讓總成本剛好等於券商成本
+        if price <= 0 or fee < 0:  # 均價缺漏或捨入誤差：改用總成本換算均價
+            price = (self.cost / self.quantity).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+            fee = self.cost - price * self.quantity
+        return Trade(self.broker, trade_id, self.symbol, Side.BUY, self.quantity, price, fee, Decimal(0), at)
+
+
+@dataclass(slots=True)
+class RefreshResult:
+    as_of: datetime
+    snapshot: PortfolioSnapshot | None
+    new_trades: list[Trade] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    ledger_error: str | None = None
+    stale_quotes: tuple[str, ...] = ()  # 這次沒更新到、沿用上次報價的股票
+    holdings_diffs: list[HoldingsDiff] = field(default_factory=list)
+    holdings_checked_at: datetime | None = None
+    pending_rebates: list[MonthlyRebate] = field(default_factory=list)  # 月退制：還沒到退回日的退佣
+    synced: bool = False  # 這次有沒有向券商與報價來源查詢（沒到查詢時間時只用資料庫重算）
+    last_sync_at: datetime | None = None
+    finalized: list[FinalizedRange] = field(default_factory=list)  # 這次用對帳單定稿的日期範圍
+
+
+@dataclass(frozen=True, slots=True)
+class FinalizedRange:
+    broker: str
+    start: date
+    end: date
+    trades: int  # 寫入的成交筆數
+
+
+MARKET_OPEN = time(9, 0)
+MAX_HISTORY_DAYS = 90  # 一次最多補幾天（券商對帳單查詢區間有限）
+
+
+class Tracker:
+    def __init__(
+        self,
+        storage: Storage,
+        sources: Sequence[TradeSource],
+        quote_source: QuoteSource,
+        snapshot_seconds: int = 60,
+        clock: Callable[[], datetime] = datetime.now,
+        startup_warnings: Sequence[str] = (),
+        fees_for: Callable[[str], FeeSchedule] = lambda _broker: DEFAULT_FEES,
+        sync_seconds: int = 0,
+    ) -> None:
+        self.storage = storage
+        self.sync_seconds = sync_seconds  # 自動查詢間隔；0 = 每次 refresh 都查（測試、命令列用）
+        self.sources = list(sources)
+        self.quote_source = quote_source
+        self._snapshot_every = timedelta(seconds=snapshot_seconds)
+        self._clock = clock
+        self.startup_warnings = list(startup_warnings)
+        self._fees_for = fees_for
+        self._quotes: dict[str, Quote] = {}
+        self._last_saved = storage.latest_snapshot_time()
+        self._broker_qty: dict[str, dict[str, int]] = {}  # 最近一次查到的券商庫存股數
+        self._holdings_checked_at: datetime | None = None
+        self._positions: dict[str, list[BrokerPosition]] = {}  # 最近一次對帳查到的券商庫存（含成本）
+        self._last_sync: datetime | None = None
+        self._history_blocked: set[str] = set()  # 對帳單還沒定稿成功的券商：先不提供期初持股匯入
+
+    @classmethod
+    def from_settings(cls, settings: Settings, storage: Storage) -> Tracker:
+        """依設定建立來源；登入失敗或缺設定的來源略過並留下警告。"""
+        sources: list[TradeSource] = []
+        warnings: list[str] = []
+        for name in settings.brokers:
+            try:
+                sources.append(create_trade_source(name, settings, storage.list_trades(broker=name)))
+            except Exception as e:  # noqa: BLE001 — 任何來源失敗都不能擋住其他來源
+                warnings.append(f"{name} 無法啟用：{e}")
+        return cls(
+            storage,
+            sources,
+            create_quote_source(settings.quote_source),
+            settings.snapshot_seconds,
+            startup_warnings=warnings,
+            fees_for=settings.fees_for,
+            sync_seconds=settings.sync_seconds,
+        )
+
+    def sync_due(self, now: datetime) -> bool:
+        if self._last_sync is None or self.sync_seconds <= 0:
+            return True
+        # 留 5 秒誤差：畫面計時器剛好到點時不會因為差幾毫秒而跳過
+        return now - self._last_sync >= timedelta(seconds=max(self.sync_seconds - 5, 0))
+
+    def refresh(self, force: bool = False) -> RefreshResult:
+        """force=True 或到了查詢時間才向券商、報價來源查詢；否則只用資料庫與上次報價重算。"""
+        result = RefreshResult(as_of=self._clock(), snapshot=None, warnings=list(self.startup_warnings))
+        result.synced = force or self.sync_due(result.as_of)
+        if result.synced:
+            self._finalize_history(result)
+            for src in self.sources:
+                try:
+                    result.new_trades += self.storage.add_trades(src.fetch_new_trades(), recorded_at=result.as_of)
+                except Exception as e:  # noqa: BLE001
+                    result.warnings.append(f"{src.name} 查詢成交失敗：{e}")
+                result.warnings += [f"{src.name} 略過：{m}" for m in getattr(src, "skipped", [])]
+
+        trades = self.storage.list_trades()
+        held = sorted(s for s, q in holdings_by_symbol(trades).items() if q > 0)
+        if held and result.synced:
+            try:
+                fresh = self.quote_source.fetch_quotes(held)
+            except Exception as e:  # noqa: BLE001
+                fresh = {}
+                result.warnings.append(f"報價更新失敗，暫用上次報價：{e}")
+            self._quotes.update(fresh)
+            result.stale_quotes = tuple(s for s in held if s not in fresh and s in self._quotes)
+
+        result.as_of = self._clock()  # 取在報價之後，剛抓到的報價才不會被當成未來資料
+        result.pending_rebates = self._post_rebates(trades, result.as_of)
+        try:
+            receivable = sum((p.amount for p in result.pending_rebates), Decimal(0))
+            result.snapshot = build_snapshot(
+                self.storage.list_cash_flows(), trades, self._quotes, result.as_of, receivable
+            )
+        except LedgerError as e:
+            result.ledger_error = str(e)
+
+        if result.snapshot is not None and (
+            result.new_trades or self._last_saved is None or result.as_of - self._last_saved >= self._snapshot_every
+        ):
+            self.storage.save_snapshot(result.snapshot)
+            self._last_saved = result.as_of
+
+        self._check_holdings(result, run=result.synced or bool(result.finalized))
+        if result.synced:
+            self._last_sync = result.as_of
+        result.last_sync_at = self._last_sync
+        return result
+
+    # ---- 對帳單定稿：補回沒開程式的日子 ----
+    def history_start(self) -> date | None:
+        """從哪一天開始用對帳單定稿：第一筆本金的日期；本金記在開盤（9:00）之後就從隔天開始。
+
+        開始記帳前的成交已經反映在期初本金與期初持股裡，不能再補，否則會重複。
+        """
+        flows = self.storage.list_cash_flows()
+        if not flows:
+            return None
+        first = min(f.occurred_at for f in flows)
+        return first.date() if first.time() <= MARKET_OPEN else first.date() + timedelta(days=1)
+
+    def _finalize_history(self, result: RefreshResult) -> None:
+        """把開始記帳後、到昨天為止還沒定稿的日子，用券商對帳單（實際手續費、稅）取代即時成交。
+
+        每家券商只在有沒定稿的日子時查一次對帳單；查詢失敗會在下次同步重試。
+        """
+        floor = self.history_start()
+        yesterday = result.as_of.date() - timedelta(days=1)
+        for src in self.sources:
+            if not isinstance(src, HistorySource):
+                continue
+            done = self.storage.finalized_through(src.name)
+            start = done + timedelta(days=1) if done else floor
+            if start is None or start > yesterday:
+                self._history_blocked.discard(src.name)
+                continue
+            if (yesterday - start).days >= MAX_HISTORY_DAYS:
+                start = yesterday - timedelta(days=MAX_HISTORY_DAYS - 1)
+                result.warnings.append(f"{src.name} 超過 {MAX_HISTORY_DAYS} 天沒有同步，只補最近 {MAX_HISTORY_DAYS} 天")
+            try:
+                history = src.fetch_history(start, yesterday)
+                end = self._safe_end(src.name, start, yesterday, history, result)
+                if end < start:
+                    self._history_blocked.add(src.name)
+                    continue
+                kept = [t for t in history if t.traded_at.date() <= end]
+                written = self.storage.replace_history(src.name, start, end, kept, recorded_at=result.as_of)
+            except Exception as e:  # noqa: BLE001
+                self._history_blocked.add(src.name)
+                result.warnings.append(f"{src.name} 查詢對帳單失敗，{start}～{yesterday} 下次同步再補：{e}")
+                continue
+            if end == yesterday:
+                self._history_blocked.discard(src.name)
+            else:
+                self._history_blocked.add(src.name)
+            result.finalized.append(FinalizedRange(src.name, start, end, written))
+            result.warnings += [f"{src.name} 對帳單略過：{m}" for m in getattr(src, "skipped", [])]
+
+    def _safe_end(self, broker: str, start: date, end: date, history: list[Trade], result: RefreshResult) -> date:
+        """帳上有即時成交、對帳單卻沒有那天的資料（券商還沒產生），只定稿到前一天，避免把成交換成空白。"""
+        history_days = {t.traded_at.date() for t in history}
+        live_days = {
+            t.traded_at.date()
+            for t in self.storage.list_trades(broker=broker)
+            if not (t.is_manual or t.is_opening) and start <= t.traded_at.date() <= end
+        }
+        missing = sorted(live_days - history_days)
+        if not missing:
+            return end
+        result.warnings.append(f"{broker} 對帳單還沒有 {missing[0]} 的成交，那天先保留即時成交，下次同步再定稿")
+        return missing[0] - timedelta(days=1)
+
+    def _post_rebates(self, trades: list[Trade], now: datetime) -> list[MonthlyRebate]:
+        """到了退回日的月份自動記一筆「手續費退佣」；成交有增刪時跟著重算。回傳還沒到期的月份。"""
+        existing = {f.flow_id: f for f in self.storage.list_cash_flows() if f.flow_id.startswith(AUTO_REBATE_PREFIX)}
+        due: set[str] = set()
+        pending: list[MonthlyRebate] = []
+        for r in monthly_rebates((t for t in trades if t.traded_at <= now), self._fees_for):
+            if r.pay_at > now:
+                pending.append(r)
+                continue
+            if r.amount <= 0:
+                continue
+            due.add(r.flow_id)
+            old = existing.get(r.flow_id)
+            if old is None or old.amount != r.amount or old.occurred_at != r.pay_at:
+                self.storage.upsert_cash_flow(CashFlow(r.flow_id, CashFlowKind.FEE_REBATE, r.amount, r.pay_at, r.note))
+        for flow_id in existing.keys() - due:  # 對應的成交被刪掉、或改回日扣
+            self.storage.delete_cash_flow(flow_id)
+        return pending
+
+    def _check_holdings(self, result: RefreshResult, run: bool) -> None:
+        """有向券商查詢的那次才查庫存；每次都拿最近一次查到的庫存和最新帳本比對（匯入、手動輸入後立即反映）。"""
+        if run:
+            for src in self.sources:
+                if not isinstance(src, (HoldingsSource, PositionSource)):
+                    continue
+                try:
+                    broker_qty = self._fetch_broker_qty(src)
+                except Exception as e:  # noqa: BLE001
+                    result.warnings.append(f"{src.name} 查詢庫存失敗：{e}")
+                    continue
+                if broker_qty is not None:
+                    self._broker_qty[src.name] = broker_qty
+            self._holdings_checked_at = result.as_of
+        diffs: list[HoldingsDiff] = []
+        for broker, broker_qty in sorted(self._broker_qty.items()):
+            ledger_qty = holdings_by_symbol(self.storage.list_trades(broker=broker))
+            for symbol in sorted(set(broker_qty) | set(ledger_qty)):
+                a, b = ledger_qty.get(symbol, 0), broker_qty.get(symbol, 0)
+                if a != b:
+                    diffs.append(HoldingsDiff(broker, symbol, a, b))
+        result.holdings_diffs = diffs
+        result.holdings_checked_at = self._holdings_checked_at
+
+    def _fetch_broker_qty(self, src: TradeSource) -> dict[str, int] | None:
+        """有成本資料的來源同時保存庫存明細，給匯入期初持股使用。"""
+        if isinstance(src, PositionSource):
+            positions = src.fetch_positions()
+            if positions is None:
+                return None
+            self._positions[src.name] = positions
+            return {p.symbol: p.quantity for p in positions}
+        return src.fetch_holdings() if isinstance(src, HoldingsSource) else None
+
+    # ---- 期初持股 ----
+    def opening_plans(self) -> list[OpeningPlan]:
+        """依最近一次對帳的券商庫存，列出帳本少記的股數（只補多出來的部分，不處理帳本比券商多的情況）。"""
+        plans: list[OpeningPlan] = []
+        for broker, positions in sorted(self._positions.items()):
+            if broker in self._history_blocked:  # 過去的成交還沒補齊，現在補期初會把它們算進去，之後重複
+                continue
+            ledger_qty = holdings_by_symbol(self.storage.list_trades(broker=broker))
+            for p in positions:
+                missing = p.quantity - ledger_qty.get(p.symbol, 0)
+                if missing <= 0:
+                    continue
+                cost = p.cost if missing == p.quantity else (p.cost * missing / p.quantity).quantize(Decimal("0.01"))
+                plans.append(OpeningPlan(broker, p.symbol, p.name, missing, cost, p.avg_price))
+        return plans
+
+    def opening_time(self) -> datetime:
+        """期初持股記在帳本最早一筆紀錄的時間（通常是期初本金），沒有紀錄時用現在。"""
+        times = [f.occurred_at for f in self.storage.list_cash_flows()]
+        times += [t.traded_at for t in self.storage.list_trades()]
+        return min(times) if times else self._clock()
+
+    def import_opening(self, plans: Sequence[OpeningPlan]) -> list[Trade]:
+        """把期初持股寫進帳本：每檔一筆買進加一筆等額投入本金（剩餘資金不變）。回傳新增的成交。
+
+        寫入前依最新帳本重算差額，超過目前缺少股數的計畫略過，重複按或用到舊畫面都不會重複記帳。
+        """
+        at = self.opening_time()
+        missing = {(p.broker, p.symbol): p.quantity for p in self.opening_plans()}
+        existing = {(t.broker, t.trade_id) for t in self.storage.list_trades() if t.is_opening}
+        added: list[Trade] = []
+        for plan in plans:
+            if plan.quantity > missing.get((plan.broker, plan.symbol), 0):
+                continue
+            missing[(plan.broker, plan.symbol)] -= plan.quantity
+            n = 1
+            while (plan.broker, f"{OPENING_ID_PREFIX}{plan.symbol}-{n}") in existing:
+                n += 1
+            trade = plan.to_trade(f"{OPENING_ID_PREFIX}{plan.symbol}-{n}", at)
+            if self.storage.add_opening(trade, recorded_at=self._clock()):
+                existing.add((trade.broker, trade.trade_id))
+                added.append(trade)
+        return added
+
+    def close(self) -> None:
+        for src in self.sources:
+            if isinstance(src, Closeable):
+                src.close()

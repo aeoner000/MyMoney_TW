@@ -5,14 +5,17 @@ description = "即時追蹤台股買賣紀錄、持股與本金價值（凱基�
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "kgisuperpy>=2.1.4",
     "pandas>=2.2",
     "python-dotenv>=1.0",
-    "streamlit>=1.40",
+    "streamlit>=1.50",  # 用到 st.fragment(run_every=...) 與 width="stretch"
+    "taishin-sdk",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
+    "ruff>=0.17.6",
 ]
 
 [build-system]
@@ -24,3 +27,20 @@ packages = ["mymoney"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "S", "BLE", "RUF"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # 中文全形標點是刻意的
+    "N802", "N803",  # 券商 SDK 規定的回呼名稱（OnReport 等）
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+
+[tool.uv.sources]
+taishin-sdk = { path = "vendor/taishin_sdk-1.0.2-cp37-abi3-win_amd64.whl" }

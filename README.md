@@ -1,62 +1,80 @@
-# MyMoney_TW
+# MyMoney_TW 我的錢
 
-即時追蹤台股買賣紀錄、持股，以及「投入本金 → 買入後剩餘資金 → 目前本金價值」的變化。
-資料來源為台新、凱基證券 API，**只讀查詢、不下單**。
+即時看清楚自己的台股帳：**投入多少本金、買完還剩多少錢、持股現在值多少、總共賺賠多少**。
+成交可以由台新、凱基證券 API 自動同步，也可以手動輸入；報價用證交所公開即時報價。
+本系統**只查詢、不下單**。
+
+## 畫面上有什麼
+
+- **目前本金價值（實際本金）** = 剩餘資金 + 持股市值 + 待退手續費折讓，並顯示相對投入本金的報酬金額與報酬率
+- 投入本金、剩餘資金、持股市值、未實現／已實現損益、現金股利、已收手續費退佣、持股比例
+- 月退制券商（台新）的手續費折讓：成交當下算進本金價值；隔月 10 日退回時才加進剩餘資金
+- 分頁：持股明細、本金走勢圖、成交紀錄、本金異動、與券商庫存對帳（可從券商庫存一鍵匯入期初持股）
+- 左側：輸入本金異動／現金股利、手動新增成交（期初持股、配股、API 未開通時的成交）
 
 ## 目前進度
 
 | 項目 | 狀態 |
 |---|---|
-| 帳本計算（平均成本法、已實現／未實現損益） | Implemented，有單元測試 |
-| SQLite 儲存（成交冪等寫入、本金價值歷史） | Implemented，有測試 |
-| Streamlit 儀表板（自動更新） | Implemented |
-| 模擬券商（假資料，用來先跑通流程） | Implemented |
-| 台新 API 介接（第一優先） | Todo：需取得官方 SDK 與文件、API 帳號與憑證 |
-| 凱基 API 介接 | Todo |
+| 帳本計算（平均成本法、已實現／未實現損益、股利、不用未來資料） | Implemented，有測試 |
+| SQLite 儲存（成交不重複記帳、自動升級舊資料庫） | Implemented，有測試 |
+| 手續費與證交稅估算（各券商折扣、日扣／月退、最低手續費、ETF、債券 ETF、當沖） | Implemented，有測試 |
+| 證交所公開即時報價（上市、上櫃、ETF） | Verified：2026-12-07 實際連線取得報價 |
+| Streamlit 儀表板、手動輸入、刪除、對帳分頁 | Implemented，有自動化畫面測試 |
+| 台新 taishin_sdk 介接（今日成交、庫存） | Implemented：2026-12-07 正式環境登入、查成交、查庫存成功；今日成交欄位待第一筆真實成交確認 |
+| 凱基 kgisuperpy 介接（今日成交、庫存） | Implemented：2026-12-07 正式環境登入、選帳號、查成交、查庫存成功（目前無持股）；成交欄位待第一筆真實成交確認 |
+| 從券商庫存匯入期初持股（剩餘資金不變、不重複匯入、可刪除） | Implemented，有測試；2026-12-07 用真實台新庫存在資料庫複本上試匯入，對帳差異歸零 |
+| 查詢頻率控制（預設每小時、立即更新按鈕）與對帳單定稿（補回沒開程式的日子、改用實際手續費與稅） | Implemented，有測試；2026-12-07 用兩家真實對帳單解析近 60 天成交（台新 70 筆、凱基 44 筆，序號不重複、重查相同），並對資料庫複本執行 `sync_once.py` 成功；尚未經歷真正跨日補資料 |
+| 券商連線檢查程式（只讀，輸出自動遮蔽個資） | Implemented |
 
-## 流程
-
-```
-券商 API（台新／凱基，只讀）
-   │ 成交回報、即時報價
-   ▼
-service.refresh() ── 成交依（券商, 成交序號）寫入 SQLite，不重複
-   │
-   ▼
-ledger.build_snapshot() ── 本金、剩餘資金、持股、損益（只用當下以前的資料）
-   │
-   ▼
-Streamlit 儀表板 ── 每 N 秒更新，並記錄本金價值走勢
-```
-
-本金價值 = 剩餘資金 + 持股市值；剩餘資金 = 投入本金 − 買進金額與費用 + 賣出淨收。
+尚未用真實帳號確認的地方列在 [設計說明「待實測確認」](docs/DESIGN.md#待實測確認)。
 
 ## 快速開始
 
 ```powershell
-uv sync                                   # 建立 .venv 並安裝鎖定依賴
-copy .env.example .env                    # 預設 MYMONEY_BROKER=mock
-uv run pytest                             # 執行測試
-uv run streamlit run dashboard/app.py     # 開啟儀表板，先在左側記錄投入本金
+uv sync                                   # 建立虛擬環境並安裝鎖定版本的套件
+copy .env.example .env                    # 預設用模擬成交與模擬報價
+uv run streamlit run dashboard/app.py     # 瀏覽器會開啟儀表板
 ```
+
+接上台新／凱基：準備憑證、在 `.env` 填帳密，執行 `uv run python scripts/check_connection.py`，
+詳細步驟見 [安裝與使用第 5 節](docs/SETUP.md#5-建立券商連線)。
+
+## 文件
+
+| 文件 | 內容 |
+|---|---|
+| [docs/SETUP.md](docs/SETUP.md) | 安裝、`.env` 設定、第一次使用、申請與接上台新／凱基 API、每日使用、備份、常見問題 |
+| [docs/DESIGN.md](docs/DESIGN.md) | 架構、計算方式、手續費與稅、資料表、券商欄位對照、待實測確認、限制 |
+| [AGENTS.md](AGENTS.md) | 開發規則（給協助開發的 AI 助手與開發者） |
 
 ## 目錄結構
 
 | 路徑 | 用途 |
 |---|---|
 | `mymoney/models.py` | 資料格式：成交、本金異動、報價、持股、本金快照 |
-| `mymoney/ledger.py` | 帳本計算（純函式，確定性） |
-| `mymoney/storage.py` | SQLite 讀寫 |
-| `mymoney/service.py` | 同步流程：拉成交 → 取報價 → 算快照 → 存歷史 |
+| `mymoney/ledger.py` | 帳本計算（純計算，不連網、不碰資料庫） |
+| `mymoney/fees.py` | 手續費與證交稅估算 |
+| `mymoney/storage.py` | SQLite 讀寫與資料表升級 |
+| `mymoney/service.py` | 同步流程：對帳單定稿 → 取今日成交 → 取報價 → 算本金 → 記錄 → 對帳；期初持股匯入 |
+| `mymoney/manual.py` | 手動輸入的檢查與建立 |
 | `mymoney/config.py` | 從環境變數／`.env` 讀設定 |
-| `mymoney/brokers/` | 券商來源：`base.py` 介面、`mock.py` 模擬、`taishin.py`、`kgi.py` |
+| `mymoney/brokers/` | 成交來源：`base.py` 介面、`mock.py` 模擬、`taishin.py` 台新、`kgi.py` 凱基 |
+| `mymoney/quotes/` | 報價來源：`base.py` 介面、`twse.py` 證交所公開報價、`mock.py` 模擬 |
 | `dashboard/app.py` | Streamlit 儀表板 |
-| `tests/` | pytest 測試 |
+| `scripts/check_connection.py` | 券商連線檢查（只讀；預設遮蔽帳號、金額等個資） |
+| `scripts/sync_once.py` | 不開畫面同步一次（可交給工作排程器每天執行；只讀） |
+| `tests/` | pytest 測試（每個模組一個檔案，`test_dashboard.py` 實際執行畫面） |
+| `docs/` | 安裝使用與設計文件 |
 | `.env.example` | 設定範本（實際 `.env` 不提交） |
-| `AGENTS.md`／`CLAUDE.md` | 開發 agent 規則 |
+| `vendor/`（不提交） | 券商提供的安裝檔，例如台新 `taishin_sdk` wheel |
+| `secrets/`（不提交） | 憑證檔，例如台新 `.pfx` |
+| `data/`（不提交） | SQLite 資料庫 |
+| `pyproject.toml`、`uv.lock` | 套件與工具設定、鎖定版本 |
+| `AGENTS.md`、`CLAUDE.md` | 開發規則 |
 
 ## 下一步
 
-1. 取得台新證券 API 的官方 SDK、文件與測試帳號，實作 `mymoney/brokers/taishin.py` 的成交與報價查詢。
-2. 確認台新回報的手續費、交易稅欄位，帳本以券商回報值為準。
-3. 再接凱基；多券商同時使用時，以（券商, 成交序號）區分。
+1. 準備台新 .pfx 憑證與凱基 CA 憑證，在 `.env` 填帳密，執行連線檢查（[步驟](docs/SETUP.md#5-建立券商連線)）。
+2. 依連線檢查的輸出確認 [待實測確認](docs/DESIGN.md#待實測確認) 的欄位，必要時調整轉換函式。
+3. 之後可加：成交主動回報、交割戶餘額核對、用券商已實現損益核對帳本、補記沒開程式那幾天的本金走勢（需歷史收盤價）。
