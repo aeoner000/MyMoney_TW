@@ -307,3 +307,46 @@ def test_weighted_gain_uses_capital_before_and_after_each_deposit():
     # 年初入金（期初點當天）也算進平均資金
     jan1 = [(date(2026, 1, 1), D("1500000"), D("1500000"))]
     assert weighted_gain(start, jan1, (date(2026, 12, 31), D("1500000"), D("1500000")))[1] == D(0)
+
+
+def test_close_gap_days_skips_weekends_and_days_with_after_close_record():
+    from mymoney.ledger import close_gap_days
+
+    records = [
+        datetime(2026, 12, 1, 20, 0),  # 收盤後有紀錄
+        datetime(2026, 12, 2, 10, 0),  # 只有盤中紀錄 → 要補
+        datetime(2026, 12, 3, 13, 30),  # 剛好收盤
+    ]
+    # 12/05、12/06 是週末
+    assert close_gap_days(records, date(2026, 12, 1), date(2026, 12, 7)) == [
+        date(2026, 12, 2),
+        date(2026, 12, 4),
+        date(2026, 12, 7),
+    ]
+    assert close_gap_days(records, date(2026, 12, 8), date(2026, 12, 7)) == []
+
+
+def test_close_on_uses_latest_close_not_after_day():
+    from mymoney.ledger import close_on
+
+    closes = {date(2026, 12, 1): D("100"), date(2026, 12, 3): D("103")}
+    assert close_on(closes, date(2026, 12, 3)) == D("103")
+    assert close_on(closes, date(2026, 12, 2)) == D("100")  # 當天沒成交沿用前一天
+    assert close_on(closes, date(2026, 11, 30)) is None
+
+
+def test_rebate_receivable_at_only_counts_unpaid_months_up_to_that_time():
+    from mymoney.fees import FeeSchedule
+    from mymoney.ledger import rebate_receivable_at
+
+    sched = FeeSchedule(discount=D("0.3"), monthly_rebate=True, rebate_day=10)
+    t1 = Trade("taishin", "a", "2330", Side.BUY, 1000, D("100"), D("1000"), D(0), datetime(2026, 11, 20, 10))
+    t2 = Trade("taishin", "b", "2330", Side.BUY, 1000, D("100"), D("500"), D(0), datetime(2026, 12, 3, 10))
+
+    def fees(_b):
+        return sched
+
+    # 12/02：只有 11 月的手續費，12/10 才退 → 待退 1000 × 0.7
+    assert rebate_receivable_at([t1, t2], datetime(2026, 12, 2, 13, 30), fees) == D("700")
+    # 12/11：11 月已退；12 月（含 12/03 那筆）還沒退
+    assert rebate_receivable_at([t1, t2], datetime(2026, 12, 11, 13, 30), fees) == D("350")

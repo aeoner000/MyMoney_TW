@@ -1,4 +1,5 @@
-"""同步一次就結束：向券商查成交、用對帳單補齊沒定稿的日子、查庫存對帳、記一筆本金價值。
+"""同步一次就結束：向券商查成交、用對帳單補齊沒定稿的日子、查庫存對帳、記一筆本金價值，
+並用歷史收盤價補上沒開程式那幾天的收盤總價值。
 
 不用開儀表板；可交給 Windows「工作排程器」每天收盤後執行（設定方式見 docs/SETUP.md 第 7 節）。
 只讀查詢，不會下單。輸出不含帳號、密碼。
@@ -63,6 +64,9 @@ def main() -> int:
     for f in r.finalized:
         print(f"  {f.broker}：用對帳單補齊 {f.start}～{f.end}，成交 {f.trades} 筆")
     print(f"  新增今日成交：{len(r.new_trades)} 筆")
+    if r.closes_filled:
+        days = "、".join(f"{d:%m/%d}" for d in r.closes_filled)
+        print(f"  用歷史收盤價補上收盤總價值（估計）：{days}")
     for t in r.opening_imported:
         print(f"  自動匯入期初持股：{t.broker} {t.symbol} {t.quantity:,} 股")
     for w in r.warnings:
@@ -77,6 +81,9 @@ def main() -> int:
     if r.snapshot is not None:
         s = r.snapshot
         print(f"  本金價值 {s.total_equity:,.0f}　剩餘資金 {s.cash:,.0f}　持股市值 {s.market_value:,.0f}")
+    # 券商物件在程式結束時還會印訊息（直接寫到主控台）；摘要印完後就把輸出導到 NUL，不讓它進到紀錄檔
+    sys.stdout.flush()
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     return 1 if r.ledger_error or r.warnings else 0
 
 

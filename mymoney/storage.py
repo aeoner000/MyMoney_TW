@@ -124,9 +124,19 @@ _MIGRATIONS: list[list[str]] = [
             note   TEXT NOT NULL DEFAULT ''
         )""",
     ],
+    # v5 → v6：本金價值歷史標記來源（live 即時、close_est 用歷史收盤價補的估計值）；新增簡單的狀態表
+    [
+        "ALTER TABLE equity_history ADD COLUMN source TEXT NOT NULL DEFAULT 'live'"
+        " CHECK (source IN ('live', 'close_est'))",
+        """CREATE TABLE app_state (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
+SOURCE_LIVE, SOURCE_CLOSE_EST = "live", "close_est"  # 本金價值紀錄的來源
 _TRADE_COLUMNS = "broker, trade_id, symbol, side, quantity, price, fee, tax, traded_at, fees_estimated"
 
 
@@ -384,11 +394,39 @@ class Storage:
         )
 
     # ---- 本金價值歷史 ----
-    def save_snapshot(self, s: PortfolioSnapshot) -> None:
+    def save_snapshot(self, s: PortfolioSnapshot, source: str = SOURCE_LIVE) -> None:
+        """記一筆本金價值；source 為 live（即時）或 close_est（用歷史收盤價補的估計值）。"""
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT OR REPLACE INTO equity_history VALUES (?,?,?,?,?)",
-                (s.as_of.isoformat(), str(s.net_deposit), str(s.cash), str(s.market_value), str(s.total_equity)),
+                "INSERT OR REPLACE INTO equity_history (as_of, net_deposit, cash, market_value, total_equity, source)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    s.as_of.isoformat(),
+                    str(s.net_deposit),
+                    str(s.cash),
+                    str(s.market_value),
+                    str(s.total_equity),
+                    source,
+                ),
+            )
+
+    def snapshot_sources(self) -> dict[datetime, str]:
+        """每筆本金價值紀錄的來源（live／close_est）。"""
+        with self._lock:
+            rows = self._conn.execute("SELECT as_of, source FROM equity_history").fetchall()
+        return {datetime.fromisoformat(r[0]): r[1] for r in rows}
+
+    # ---- 收盤補值進度 ----
+    def closes_checked_through(self) -> date | None:
+        """收盤補值已處理到哪一天（含）：之前的日子已補好或確認是休市日，不再查。"""
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM app_state WHERE key = 'closes_checked_through'").fetchone()
+        return date.fromisoformat(row[0]) if row else None
+
+    def set_closes_checked_through(self, day: date) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO app_state VALUES ('closes_checked_through', ?)", (day.isoformat(),)
             )
 
     def daily_equity(self, year: int | None = None) -> list[tuple[date, Decimal, Decimal, Decimal, Decimal]]:

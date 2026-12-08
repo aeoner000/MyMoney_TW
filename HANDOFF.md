@@ -1,25 +1,27 @@
 # 交接文件
 
-> 更新日期：2026-12-07｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
+> 更新日期：2026-12-08｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
 > 這不是規格。系統規格、計算規則與券商欄位對照以 [README](README.md)、[設計說明](docs/DESIGN.md)、[安裝與使用](docs/SETUP.md) 為準。
 
 ## 一、接手先讀什麼
 1. [README.md](README.md)：專案目標、畫面功能、目前進度表、快速開始與目錄結構。
 2. [AGENTS.md](AGENTS.md)：開發規則與紅線（`CLAUDE.md` 只指向它）。
-3. [docs/DESIGN.md](docs/DESIGN.md)：分層架構、核心規則、本金與手續費計算、SQLite 資料表（v4）、成交序號與「待實測確認」清單。
+3. [docs/DESIGN.md](docs/DESIGN.md)：分層架構、核心規則、本金與手續費計算、SQLite 資料表（v6）、成交序號與「待實測確認」清單。
 4. [docs/SETUP.md](docs/SETUP.md)：環境安裝、`.env` 設定、台新／凱基憑證與連線設定、每日使用與排程。
 
 ## 二、目前進度與狀態（2026-12-08）
 - **核心定位**：只讀不下單的台股帳務與本金即時儀表板（Streamlit + SQLite）。金額一律使用 `Decimal`，快照不使用未來資料，券商只呼叫登入、查成交、查庫存、查對帳單、取報價與登出。
-- **測試與品質檢查**：`pytest -q` 115 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
+- **測試與品質檢查**：`pytest -q` 125 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
 - **已完成項目**：
   - **帳本與手續費計算（Implemented）**：平均成本法、已實現／未實現損益、現金股利、`as_of` 時間截斷；支援日扣／月退手續費折讓、最低手續費（整股 20 元／零股 1 元）、ETF／債券 ETF／手動當沖稅率；支援開始記帳前已付但隔月才退的 `prestart_fees` 計算。
-  - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v5`（`trades`、`cash_flows`、`equity_history`、`sync_state`、`prestart_fees`、`history_events`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
+  - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v6`（`trades`、`cash_flows`、`equity_history`（含來源 `live`／`close_est`）、`sync_state`、`prestart_fees`、`history_events`、`app_state`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
   - **報價來源（Verified，2026-12-07）**：證交所公開即時報價（`mis.twse.com.tw`，上市／上櫃／ETF 實測可取價，更新間隔下限 5 秒）。
   - **台新 `taishin_sdk 1.0.2`（Implemented）**：2026-12-07 正式環境登入、查今日成交、查庫存、對帳單回補（近 60 天 70 筆成交，序號不重複）及期初持股自動匯入（於資料庫複本實測，對帳差異歸零）。
   - **凱基 `kgisuperpy 2.1.4`（Implemented）**：2026-12-07 正式環境登入（CA 憑證驗證通過）、`set_Account` 選取證券帳號、查今日成交、查庫存（目前無持股）、對帳單回補（近 60 天 44 筆成交）；期初持股匯入尚未實作。
-  - **Streamlit 儀表板與 CLI（Implemented）**：一頁式深色畫面（1440×810 不捲動）：主數字列（總價值、今日損益、總損益、剩餘資金、持股市值、投入成本）、總價值走勢（1M／3M／今年／全部）、持股、損益卡（各年度／報酬拆解）、近期成交與本金、帳戶與對帳；提供 `scripts/check_connection.py`（預設遮蔽個資）、`scripts/sync_once.py`（適合排程）與 `scripts/import_history.py`（記帳前歷年明細）。
-  - **記帳前歷年明細（Implemented，2026-12-08 已匯入實際資料庫）**：由 2021～2026 銀行交割戶明細與券商已實現損益整理成 `data/history_events.csv`（788 筆，不進 Git），歷年本金 990,758（依使用者提供的銀行實核清單）、記帳前累計損益 237,365；匯入前的資料庫備份在 `data/mymoney-before-history-*.db`。記帳前走勢以成本計。
+  - **Streamlit 儀表板與 CLI（Implemented）**：一頁式深色畫面（視窗高 560 以上不捲動，各區塊依視窗高度伸縮、內容多時在區塊內捲動）：主數字列（總價值、今日損益、總損益、剩餘資金、持股市值、投入成本）、總價值走勢（1M／3M／今年／全部）、持股、損益卡（各年度／報酬拆解）、近期成交與本金、帳戶與對帳；提供 `scripts/check_connection.py`（預設遮蔽個資）、`scripts/sync_once.py`（適合排程）與 `scripts/import_history.py`（記帳前歷年明細）。
+  - **收盤補值（Implemented，2026-12-08）**：沒開程式、或只在盤中開過的交易日，同步時用證交所／櫃買中心「個股日成交資訊」的收盤價補一筆 13:30 的估計值（`quotes/history.py`，實測上市、上櫃皆可取價）；處理進度記在 `app_state`。實際資料庫目前沒有缺口。
+  - **Windows 工作排程（2026-12-08 已在這台電腦建立）**：`scripts/schedule.ps1` 建立 `MyMoney_TW Sync`（平日 14:00 跑 `sync_once.py`，錯過就開機後補跑，摘要在 `log/sync_once.log`）與 `MyMoney_TW Dashboard`（登入時背景啟動儀表板，固定 8501 埠）；透過 `scripts/run_hidden.vbs` 不跳出視窗。已手動觸發兩者成功；`-StopDashboard` 可關掉背景儀表板。
+  - **記帳前歷年明細（Implemented，2026-12-08 已匯入實際資料庫）**：由 2021～2026 銀行交割戶明細與券商已實現損益整理成 `data/history_events.csv`（788 筆，不進 Git），歷年本金 990,758（依使用者提供的銀行實核清單）、記帳前累計損益 237,365；匯入前的資料庫備份在 `data/mymoney-before-history-*.db`；升級到 v6 前的備份在 `data/mymoney-before-v6-*.db`。記帳前走勢以成本計。
 
 ## 三、這台電腦的環境與注意事項
 - **系統與套件**：Windows 10+、Python 3.12+、uv 管理 `.venv` 與 `uv.lock`；正式 SQLite 資料在 `data/mymoney.db`（不進 Git）。
@@ -42,8 +44,9 @@
 - **跨日對帳單定稿**：目前僅以近 60 天對帳單在資料庫複本驗證 `sync_once.py`，尚未歷經真實跨日補抓與定稿。
 - **凱基期初持股匯入**：因凱基帳戶目前無庫存，`kgi.py` 尚未實作含成本的 `fetch_positions()`。
 - **配股（股票股利）**：目前畫面無手動輸入管道，收到配股時上方會提示帳本與券商庫存不一致。
+- **儀表板與排程同步同時登入券商**（待實測第 11 項）：儀表板開著時 14:00 排程會再登入一次，是否會把儀表板的連線踢掉還沒確認。
 
 ## 六、建議的下一步
 1. 在下一筆真實交易日成交發生時，透過對帳提示與 `scripts/check_connection.py` 核對 [docs/DESIGN.md「待實測確認」](docs/DESIGN.md#待實測確認) 的剩餘欄位，並觀察真實跨日對帳單定稿是否正常。
-2. 依需求於 Windows 工作排程器設定每日盤後執行 `uv run python scripts/sync_once.py`；並留意凱基 CA 憑證於 **2027-01-01** 到期前完成展延。
-3. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳，以及未開程式日子的歷史每日淨值補算；記帳前走勢若要改用市值，需要當時持股與歷史收盤價。2026/12/03～12/06 沒有銀行明細，若期間有出入金要補進歷年明細 CSV 再匯入一次。
+2. 平日 14:00 排程跑過後看 `log/sync_once.log`，並在儀表板開著時按「立即更新」確認沒有被踢線（待實測第 11 項）；留意凱基 CA 憑證於 **2027-01-01** 到期前完成展延。
+3. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳、手機版畫面（建議 Tailscale 連回家裡電腦）；記帳前走勢若要改用市值，需要當時持股與歷史收盤價。2026/12/03～12/06 沒有銀行明細，若期間有出入金要補進歷年明細 CSV 再匯入一次。

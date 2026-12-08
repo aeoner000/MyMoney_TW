@@ -22,16 +22,20 @@ from mymoney.brokers import (
 from mymoney.config import Settings
 from mymoney.fees import DEFAULT_FEES, FeeSchedule
 from mymoney.ledger import (
+    MARKET_CLOSE,
     DailyRow,
     LedgerError,
     MonthlyRebate,
     YearGain,
     build_snapshot,
+    close_gap_days,
+    close_on,
     history_points,
     holdings_by_symbol,
     merge_history,
     monthly_rebates,
     prestart_gain_amount,
+    rebate_receivable_at,
     yearly_gains,
 )
 from mymoney.models import (
@@ -48,7 +52,8 @@ from mymoney.models import (
     Trade,
 )
 from mymoney.quotes import QuoteSource, create_quote_source
-from mymoney.storage import Storage
+from mymoney.quotes.history import CloseSource, TwHistoryCloses
+from mymoney.storage import SOURCE_CLOSE_EST, Storage
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +99,7 @@ class RefreshResult:
     last_sync_at: datetime | None = None
     finalized: list[FinalizedRange] = field(default_factory=list)  # 這次用對帳單定稿的日期範圍
     opening_imported: list[Trade] = field(default_factory=list)  # 這次自動匯入的期初持股
+    closes_filled: list[date] = field(default_factory=list)  # 這次用歷史收盤價補上收盤總價值的日子
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +130,7 @@ class HistoryImportPlan:
 
 MARKET_OPEN = time(9, 0)
 MAX_HISTORY_DAYS = 90  # 一次最多補幾天（券商對帳單查詢區間有限）
+CALENDAR_SYMBOL = "0050"  # 判斷哪天有開市的參考股票：每個交易日都有成交
 
 
 class Tracker:
@@ -138,8 +145,10 @@ class Tracker:
         fees_for: Callable[[str], FeeSchedule] = lambda _broker: DEFAULT_FEES,
         sync_seconds: int = 0,
         auto_opening: bool = False,
+        close_source: CloseSource | None = None,
     ) -> None:
         self.storage = storage
+        self.close_source = close_source  # 歷史收盤價：補沒開程式那幾天的收盤總價值；None = 不補
         self.sync_seconds = sync_seconds  # 自動查詢間隔；0 = 每次 refresh 都查（測試、命令列用）
         # True：券商第一次查到庫存、帳本還沒有這家的期初持股時，自動匯入（之後的差異只提示，不自動補）
         self.auto_opening = auto_opening
@@ -177,6 +186,7 @@ class Tracker:
             fees_for=settings.fees_for,
             sync_seconds=settings.sync_seconds,
             auto_opening=True,
+            close_source=TwHistoryCloses() if settings.quote_source == "twse" else None,
         )
 
     def sync_due(self, now: datetime) -> bool:
@@ -218,6 +228,8 @@ class Tracker:
 
         result.as_of = self._clock()  # 取在報價之後，剛抓到的報價才不會被當成未來資料
         result.pending_rebates = self._post_rebates(trades, result.as_of)
+        if result.synced:
+            self._backfill_closes(result)
         try:
             receivable = sum((p.amount for p in result.pending_rebates), Decimal(0))
             result.snapshot = build_snapshot(
@@ -236,6 +248,73 @@ class Tracker:
             self._last_sync = result.as_of
         result.last_sync_at = self._last_sync
         return result
+
+    # ---- 收盤補值：沒開程式的日子用歷史收盤價估當天收盤總價值 ----
+    def _backfill_closes(self, result: RefreshResult) -> None:
+        """開始記帳後、到昨天為止，沒有收盤後紀錄的交易日補一筆 13:30 的估計值（來源標 close_est）。
+
+        持股與現金用當天收盤前的成交與本金異動（已用對帳單定稿），股價用當天收盤價。
+        處理過的日子記在資料庫，之後不再查；查詢失敗下次同步重試。
+        """
+        if self.close_source is None:
+            return
+        history = self.storage.equity_history()
+        if not history:
+            return
+        yesterday = result.as_of.date() - timedelta(days=1)
+        checked = self.storage.closes_checked_through()
+        start = checked + timedelta(days=1) if checked else history[0][0].date()
+        start = max(start, yesterday - timedelta(days=MAX_HISTORY_DAYS - 1))
+        if start > yesterday:
+            return
+        gaps = close_gap_days((row[0] for row in history), start, yesterday)
+        if not gaps:
+            self.storage.set_closes_checked_through(yesterday)
+            return
+
+        trades = self.storage.list_trades()
+        at = {d: datetime.combine(d, MARKET_CLOSE) for d in gaps}
+        held = {d: set(holdings_by_symbol(trades, as_of=at[d])) for d in gaps}
+        try:
+            calendar: set[date] = set()
+            for y, m in sorted({(d.year, d.month) for d in gaps} | {(yesterday.year, yesterday.month)}):
+                calendar |= set(self.close_source.fetch_month(CALENDAR_SYMBOL, y, m))
+            closes: dict[str, dict[date, Decimal]] = {}
+            for symbol in sorted(set().union(*held.values())):
+                closes[symbol] = {}
+                for y, m in sorted({(d.year, d.month) for d in gaps if symbol in held[d]}):
+                    closes[symbol].update(self.close_source.fetch_month(symbol, y, m))
+        except Exception as e:  # noqa: BLE001
+            result.warnings.append(f"查詢歷史收盤價失敗，沒開程式那幾天的收盤總價值下次同步再補：{e}")
+            return
+        if not calendar:
+            result.warnings.append("查不到交易日曆（歷史收盤價），沒開程式那幾天的收盤總價值下次同步再補")
+            return
+
+        known = max(calendar)  # 收盤資料已公布到哪一天；之後的日子先不處理（不能當成休市）
+        flows = self.storage.list_cash_flows()
+        prestart = self.storage.prestart_fees()
+        for d in gaps:
+            if d > known:
+                break
+            if d not in calendar:  # 休市日
+                continue
+            quotes: dict[str, Quote] = {}
+            for symbol in sorted(held[d]):
+                price = close_on(closes.get(symbol, {}), d)
+                if price is None:
+                    result.warnings.append(f"查不到 {symbol} 在 {d} 的收盤價，當天收盤總價值以成本估計")
+                    continue
+                quotes[symbol] = Quote(symbol, price, at[d])
+            try:
+                receivable = rebate_receivable_at(trades, at[d], self._fees_for, prestart)
+                snapshot = build_snapshot(flows, trades, quotes, at[d], receivable)
+            except LedgerError as e:
+                result.warnings.append(f"{d} 的收盤總價值無法估計：{e}")
+                continue
+            self.storage.save_snapshot(snapshot, source=SOURCE_CLOSE_EST)
+            result.closes_filled.append(d)
+        self.storage.set_closes_checked_through(min(known, yesterday))
 
     # ---- 對帳單定稿：補回沒開程式的日子 ----
     def history_start(self) -> date | None:

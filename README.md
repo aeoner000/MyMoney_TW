@@ -30,6 +30,8 @@
 | 從券商庫存匯入期初持股（剩餘資金不變、不重複匯入、可刪除） | Implemented，有測試；2026-12-07 用真實台新庫存在資料庫複本上試匯入，對帳差異歸零 |
 | 查詢頻率控制（預設每小時、立即更新按鈕）與對帳單定稿（補回沒開程式的日子、改用實際手續費與稅） | Implemented，有測試；2026-12-07 用兩家真實對帳單解析近 60 天成交（台新 70 筆、凱基 44 筆，序號不重複、重查相同），並對資料庫複本執行 `sync_once.py` 成功；尚未經歷真正跨日補資料 |
 | 券商連線檢查程式（只讀，輸出自動遮蔽個資） | Implemented |
+| 收盤補值（沒開程式、或只在盤中開過的交易日，用歷史收盤價估當天收盤總價值） | Implemented，有測試；2026-12-08 實際取得上市、上櫃 12 月收盤價 |
+| Windows 工作排程（平日 14:00 同步、登入時背景啟動儀表板） | Implemented；2026-12-08 已在這台電腦建立，手動觸發同步與儀表板皆成功 |
 | 記帳前歷年明細匯入（投入成本＝歷年本金、完整走勢、各年度損益） | Implemented，有測試；2026-12-08 用 2021～2026 銀行交割戶明細與券商已實現損益整理 788 筆匯入實際資料庫，歷年本金 990,758、記帳前累計損益 237,365 |
 
 尚未用真實帳號確認的地方列在 [設計說明「待實測確認」](docs/DESIGN.md#待實測確認)。
@@ -66,11 +68,13 @@ uv run streamlit run dashboard/app.py     # 瀏覽器會開啟儀表板
 | `mymoney/manual.py` | 手動輸入的檢查與建立 |
 | `mymoney/config.py` | 從環境變數／`.env` 讀設定 |
 | `mymoney/brokers/` | 成交來源：`base.py` 介面、`mock.py` 模擬、`taishin.py` 台新、`kgi.py` 凱基 |
-| `mymoney/quotes/` | 報價來源：`base.py` 介面、`twse.py` 證交所公開報價、`mock.py` 模擬 |
+| `mymoney/quotes/` | 報價來源：`base.py` 介面、`twse.py` 證交所公開即時報價、`history.py` 證交所／櫃買歷史收盤價、`mock.py` 模擬 |
 | `dashboard/app.py` | Streamlit 儀表板 |
 | `.streamlit/config.toml` | 儀表板主題與色票設定 |
 | `scripts/check_connection.py` | 券商連線檢查（只讀；預設遮蔽帳號、金額等個資） |
 | `scripts/sync_once.py` | 不開畫面同步一次（可交給工作排程器每天執行；只讀） |
+| `scripts/schedule.ps1` | 建立／移除 Windows 工作排程（平日 14:00 同步、登入時啟動儀表板；不需系統管理員） |
+| `scripts/run_hidden.vbs` | 排程用的啟動器：不跳出黑色視窗執行同步或儀表板 |
 | `scripts/import_history.py` | 匯入記帳前歷年明細 CSV（先預覽，`--apply` 才寫入，寫入前備份資料庫） |
 | `tests/` | pytest 測試（每個模組一個檔案，`test_dashboard.py` 實際執行畫面） |
 | `docs/` | 安裝使用與設計文件 |
@@ -78,6 +82,7 @@ uv run streamlit run dashboard/app.py     # 瀏覽器會開啟儀表板
 | `vendor/`（不提交） | 券商提供的安裝檔，例如台新 `taishin_sdk` wheel |
 | `secrets/`（不提交） | 憑證檔，例如台新 `.pfx` |
 | `data/`（不提交） | SQLite 資料庫 |
+| `log/`（不提交） | 排程同步的摘要紀錄 `sync_once.log` |
 | `pyproject.toml`、`uv.lock` | 套件與工具設定、鎖定版本 |
 | `HANDOFF.md` | 交接文件：現況、環境注意事項、Git 狀態與建議下一步 |
 | `AGENTS.md`、`CLAUDE.md` | 開發規則 |
@@ -86,4 +91,4 @@ uv run streamlit run dashboard/app.py     # 瀏覽器會開啟儀表板
 
 1. 準備台新 .pfx 憑證與凱基 CA 憑證，在 `.env` 填帳密，執行連線檢查（[步驟](docs/SETUP.md#5-建立券商連線)）。
 2. 依連線檢查的輸出確認 [待實測確認](docs/DESIGN.md#待實測確認) 的欄位，必要時調整轉換函式。
-3. 之後可加：成交主動回報、交割戶餘額核對、用券商已實現損益核對帳本、補記沒開程式那幾天的本金走勢（需歷史收盤價）。
+3. 之後可加：成交主動回報、交割戶餘額核對、用券商已實現損益核對帳本、手機版畫面（Tailscale 連回家裡電腦）。

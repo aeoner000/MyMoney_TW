@@ -157,3 +157,35 @@ def test_import_history_replaces_events_and_shifts_saved_deposit_idempotently():
 
     with pytest.raises(ValueError):
         st.import_history(events, CashFlow("other", CashFlowKind.PRESTART_GAIN, Decimal("1"), start))
+
+
+def test_upgrade_from_version_5_marks_old_snapshots_live(tmp_path):
+    """v5 資料庫（equity_history 沒有 source、沒有 app_state）升級後，舊紀錄標為 live。"""
+    db = tmp_path / "v5.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(_BASE_SCHEMA)
+    for step in _MIGRATIONS[:5]:
+        for sql in step:
+            conn.execute(sql)
+    conn.execute("PRAGMA user_version = 5")
+    conn.execute("INSERT INTO equity_history VALUES ('2026-12-07T20:00:00','1000','1000','0','1000')")
+    conn.commit()
+    conn.close()
+
+    st = Storage(db)
+    assert st.schema_version == SCHEMA_VERSION
+    assert st.snapshot_sources() == {datetime(2026, 12, 7, 20, 0): "live"}
+    assert st.closes_checked_through() is None
+
+
+def test_snapshot_source_and_close_progress():
+    st = Storage(":memory:")
+    snap = PortfolioSnapshot(NOW, Decimal("1000"), Decimal("1000"), (), Decimal(0))
+    st.save_snapshot(snap, source="close_est")
+    assert st.snapshot_sources() == {NOW: "close_est"}
+    assert st.equity_history()[0][4] == Decimal("1000")
+    with pytest.raises(sqlite3.IntegrityError):
+        st.save_snapshot(snap, source="guess")
+    st.set_closes_checked_through(date(2026, 12, 5))
+    st.set_closes_checked_through(date(2026, 12, 7))
+    assert st.closes_checked_through() == date(2026, 12, 7)

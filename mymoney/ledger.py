@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from mymoney.fees import FeeSchedule, rebate_amount, rebate_rate
@@ -165,6 +165,33 @@ def monthly_rebates(
             )
         )
     return out
+
+
+def rebate_receivable_at(
+    trades: Iterable[Trade],
+    at: datetime,
+    fees_for: Callable[[str], FeeSchedule],
+    prestart_fees: Mapping[tuple[str, str], Decimal] | None = None,
+) -> Decimal:
+    """at 那一刻還沒到退回日的月退折讓合計（只用 at 當下或之前的成交）。"""
+    rebates = monthly_rebates((t for t in trades if t.traded_at <= at), fees_for, prestart_fees)
+    return sum((r.amount for r in rebates if r.pay_at > at), Decimal(0))
+
+
+MARKET_CLOSE = time(13, 30)  # 收盤時間：這之後的紀錄才算當天收盤總價值
+
+
+def close_gap_days(record_times: Iterable[datetime], start: date, end: date) -> list[date]:
+    """start～end（含）的平日裡，沒有收盤後（13:30 以後）紀錄的日子；休市日由呼叫端再用交易日曆排除。"""
+    closed = {t.date() for t in record_times if t.time() >= MARKET_CLOSE}
+    days = (start + timedelta(days=i) for i in range((end - start).days + 1))
+    return [d for d in days if d.weekday() < 5 and d not in closed]
+
+
+def close_on(closes: Mapping[date, Decimal], day: date) -> Decimal | None:
+    """day 當天的收盤價；當天沒有成交（暫停交易、冷門股）時沿用之前最近一天的收盤價。"""
+    earlier = [d for d in closes if d <= day]
+    return closes[max(earlier)] if earlier else None
 
 
 def period_gain(

@@ -191,3 +191,84 @@ def test_history_import_sets_lifetime_deposit_and_full_daily_series():
     years = {y.year: y.gain for y in tracker.yearly_gains(s)}
     assert years == {2024: Decimal(0), 2025: Decimal("480000"), 2026: Decimal("20000")}
     assert sum(years.values()) == s.total_return
+
+
+class FakeCloses:
+    """假的歷史收盤價：0050 當交易日曆（12/03 休市），2330 有收盤價。"""
+
+    name = "fake_closes"
+
+    def __init__(self, through: date = date(2026, 12, 8)) -> None:
+        self.through = through
+        self.calls: list[tuple[str, int, int]] = []
+        self.fail = False
+        days = [date(2026, 12, d) for d in (1, 2, 4, 7, 8)]
+        self.data = {
+            "0050": dict.fromkeys(days, Decimal("200")),
+            "2330": {
+                date(2026, 12, 1): Decimal("1000"),
+                date(2026, 12, 2): Decimal("1010"),
+                date(2026, 12, 4): Decimal("1020"),
+                date(2026, 12, 7): Decimal("990"),  # 12/08 沒成交：沿用 12/07
+            },
+        }
+
+    def fetch_month(self, symbol, year, month):
+        self.calls.append((symbol, year, month))
+        if self.fail:
+            raise ConnectionError("證交所逾時")
+        return {d: p for d, p in self.data.get(symbol, {}).items() if d <= self.through}
+
+
+def test_backfill_closes_fills_trading_days_without_after_close_record():
+    closes = FakeCloses()
+    clock = Clock(datetime(2026, 12, 1, 20, 0))
+    st = Storage(":memory:")
+    st.add_cash_flow(CashFlow("f1", CashFlowKind.DEPOSIT, Decimal("1000000"), datetime(2026, 12, 1, 8)))
+    buy = Trade("x", "b1", "2330", Side.BUY, 1000, Decimal("900"), Decimal(0), Decimal(0), datetime(2026, 12, 1, 10))
+    st.add_trades([buy], datetime(2026, 12, 1, 10))
+    tracker = Tracker(st, [], FlakyQuotes(), clock=clock, close_source=closes)
+    tracker.refresh(force=True)  # 12/01 20:00 即時紀錄
+    clock.t = datetime(2026, 12, 2, 10, 0)
+    tracker.refresh(force=True)  # 12/02 只有盤中紀錄
+    clock.t = datetime(2026, 12, 9, 14, 0)
+    r = tracker.refresh(force=True)
+
+    assert r.closes_filled == [date(2026, 12, 2), date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8)]
+    daily = {d: eq for d, _dep, _c, _m, eq in st.daily_equity()}
+    assert daily[date(2026, 12, 4)] == Decimal("100000") + 1000 * Decimal("1020")
+    assert daily[date(2026, 12, 8)] == Decimal("100000") + 1000 * Decimal("990")  # 沒成交沿用前一天
+    assert date(2026, 12, 3) not in daily  # 休市日不補
+    est = [t for t, src in st.snapshot_sources().items() if src == "close_est"]
+    assert sorted(t.date() for t in est) == r.closes_filled
+    assert all(t.hour == 13 and t.minute == 30 for t in est)
+    assert st.closes_checked_through() == date(2026, 12, 8)
+
+    calls = len(closes.calls)
+    clock.t = datetime(2026, 12, 9, 15, 0)
+    assert tracker.refresh(force=True).closes_filled == []
+    assert len(closes.calls) == calls  # 處理過的日子不再查
+
+
+def test_backfill_closes_waits_for_unpublished_day_and_retries_after_failure():
+    closes = FakeCloses(through=date(2026, 12, 7))  # 12/08 的收盤資料還沒公布
+    clock = Clock(datetime(2026, 12, 4, 20, 0))
+    st = Storage(":memory:")
+    st.add_cash_flow(CashFlow("f1", CashFlowKind.DEPOSIT, Decimal("1000"), datetime(2026, 12, 4, 8)))
+    tracker = Tracker(st, [], FlakyQuotes(), clock=clock, close_source=closes)
+    tracker.refresh(force=True)
+
+    closes.fail = True
+    clock.t = datetime(2026, 12, 9, 14, 0)
+    r = tracker.refresh(force=True)
+    assert r.closes_filled == [] and any("歷史收盤價" in w for w in r.warnings)
+    assert st.closes_checked_through() is None
+
+    closes.fail = False
+    clock.t = datetime(2026, 12, 9, 15, 0)
+    assert tracker.refresh(force=True).closes_filled == [date(2026, 12, 7)]
+    assert st.closes_checked_through() == date(2026, 12, 7)  # 12/08 不能當成休市，之後再補
+
+    closes.through = date(2026, 12, 8)
+    clock.t = datetime(2026, 12, 9, 16, 0)
+    assert tracker.refresh(force=True).closes_filled == [date(2026, 12, 8)]
