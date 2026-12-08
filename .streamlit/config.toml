@@ -1,0 +1,11 @@
+# 深色交易終端主題：近黑底、深灰面板、琥珀黃強調色；紅漲綠跌只用在損益與買賣。
+[theme]
+base = "dark"
+primaryColor = "#f5b544"
+backgroundColor = "#0b0f14"
+secondaryBackgroundColor = "#11161d"
+textColor = "#e6edf3"
+borderColor = "#1f2833"
+baseRadius = "0.6rem"
+showWidgetBorder = true
+dataframeHeaderBackgroundColor = "#151c25"

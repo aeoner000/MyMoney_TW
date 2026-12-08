@@ -1,14 +1,16 @@
-"""手動輸入：期初持股、API 開通前的成交、股票股利、本金異動。"""
+"""手動輸入：期初持股、API 開通前的成交、股票股利、本金異動、記帳前歷年明細（CSV）。"""
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 import uuid
-from datetime import datetime
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 
 from mymoney.fees import FeeSchedule, estimate_costs
-from mymoney.models import MANUAL_ID_PREFIX, CashFlow, CashFlowKind, Side, Trade
+from mymoney.models import MANUAL_ID_PREFIX, CashFlow, CashFlowKind, HistoryEvent, HistoryKind, Side, Trade
 
 _SYMBOL = re.compile(r"^[0-9A-Z]{4,6}$")
 
@@ -55,3 +57,31 @@ def make_cash_flow(kind: CashFlowKind, amount: Decimal, occurred_at: datetime, n
     if amount <= 0:
         raise ValueError("金額必須大於 0")
     return CashFlow(uuid.uuid4().hex, kind, amount, occurred_at, note.strip())
+
+
+HISTORY_COLUMNS = ("date", "kind", "amount", "note")
+
+
+def parse_history_csv(text: str) -> list[HistoryEvent]:
+    """讀記帳前歷年明細 CSV：欄位 date（YYYY-MM-DD）、kind、amount、note。
+
+    kind：DEPOSIT／WITHDRAW（金額為正數）、REALIZED／DIVIDEND／REBATE／INTEREST／OTHER（帶正負號的損益）。
+    任何一列有錯就整份拒絕，錯誤訊息帶行號。
+    """
+    reader = csv.DictReader(io.StringIO(text.lstrip("﻿")))
+    if reader.fieldnames is None or tuple(reader.fieldnames[:4]) != HISTORY_COLUMNS:
+        raise ValueError(f"第一列必須是欄位名稱：{','.join(HISTORY_COLUMNS)}")
+    events: list[HistoryEvent] = []
+    for line, row in enumerate(reader, start=2):
+        try:
+            day = date.fromisoformat((row["date"] or "").strip())
+            kind = HistoryKind((row["kind"] or "").strip().upper())
+            amount = Decimal((row["amount"] or "").strip().replace(",", ""))
+        except (ValueError, InvalidOperation) as e:
+            raise ValueError(f"第 {line} 列格式不正確：{e}") from e
+        if kind in (HistoryKind.DEPOSIT, HistoryKind.WITHDRAW) and amount <= 0:
+            raise ValueError(f"第 {line} 列：投入、提出的金額必須大於 0")
+        events.append(HistoryEvent(day, kind, amount, (row.get("note") or "").strip()))
+    if not events:
+        raise ValueError("檔案裡沒有任何明細")
+    return events

@@ -1,12 +1,25 @@
 """帳本計算測試。數字為手算可驗證的示範值，不代表實際交易。"""
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
 
-from mymoney.ledger import LedgerError, build_snapshot, holdings_by_symbol
-from mymoney.models import CashFlow, CashFlowKind, Quote, Side, Trade
+from mymoney.ledger import (
+    LedgerError,
+    MonthlyRebate,
+    build_snapshot,
+    change_since_previous_day,
+    history_points,
+    holdings_by_symbol,
+    merge_history,
+    period_gain,
+    prestart_gain_amount,
+    rebate_for_month,
+    weighted_gain,
+    yearly_gains,
+)
+from mymoney.models import CashFlow, CashFlowKind, HistoryEvent, HistoryKind, Quote, Side, Trade
 
 T0 = datetime(2026, 12, 7, 9, 0)
 D = Decimal
@@ -154,3 +167,143 @@ def test_rebate_receivable_counts_in_equity_not_cash():
     assert s.cash == D("1000000")
     assert s.total_equity == D("1000997")
     assert s.total_return == D("997")
+
+
+def test_period_gain_excludes_deposits_in_between():
+    # 總價值 100 萬 → 130 萬，期間又投入 20 萬：真正賺 10 萬；
+    # 報酬率用簡單 Dietz：分母 = 期初 100 萬 + 期間投入的一半 10 萬
+    gain, pct = period_gain(D("1000000"), D("1000000"), D("1300000"), D("1200000"))
+    assert gain == D("100000")
+    assert pct == D("100000") / D("1100000") * 100
+    assert period_gain(D("1000"), D("1000"), D("1010"), D("1000")) == (D("10"), D("1"))  # 沒有進出時 ÷ 期初
+    assert period_gain(D("0"), D("0"), D("500"), D("0")) == (D("500"), None)
+
+
+def _day(d, deposit, equity):
+    return (d, D(deposit), D("0"), D("0"), D(equity))
+
+
+def test_change_since_previous_day_uses_last_earlier_day_only():
+    daily = [
+        _day(date(2026, 12, 4), "1000000", "1010000"),
+        _day(date(2026, 12, 5), "1000000", "1020000"),
+        _day(date(2026, 12, 8), "1000000", "9999999"),  # 今天的紀錄不能當基準
+    ]
+    gain, pct = change_since_previous_day(daily, date(2026, 12, 8), D("1030200"), D("1000000"))
+    assert gain == D("10200")
+    assert pct == D("1")
+    # 今天中午匯入 5 萬：不算獲利
+    gain, _ = change_since_previous_day(daily, date(2026, 12, 8), D("1070000"), D("1050000"))
+    assert gain == D("0")
+
+
+def test_change_since_previous_day_without_history():
+    assert change_since_previous_day([], date(2026, 12, 8), D("1"), D("1")) is None
+    only_today = [_day(date(2026, 12, 8), "1", "1")]
+    assert change_since_previous_day(only_today, date(2026, 12, 8), D("2"), D("1")) is None
+
+
+def test_rebate_for_month_counts_only_that_month():
+    def reb(broker, month, amount):
+        return MonthlyRebate(broker, month, D("0"), D("0.72"), D(amount), datetime(2027, 1, 10))
+
+    rebates = [reb("taishin", "2026-11", "5846"), reb("taishin", "2026-12", "2990"), reb("kgi", "2026-12", "10")]
+    assert rebate_for_month(rebates, datetime(2026, 12, 8, 14, 0)) == D("3000")
+    assert rebate_for_month(rebates, datetime(2027, 2, 1)) == D("0")
+
+
+# ---- 記帳前歷年明細、記帳前累計損益、各年度損益 ----
+HIST = [
+    HistoryEvent(date(2024, 3, 1), HistoryKind.DEPOSIT, D("100000")),
+    HistoryEvent(date(2024, 6, 1), HistoryKind.REALIZED, D("5000")),
+    HistoryEvent(date(2024, 6, 1), HistoryKind.OTHER, D("-20")),  # 同一天合併
+    HistoryEvent(date(2025, 2, 1), HistoryKind.WITHDRAW, D("30000")),
+    HistoryEvent(date(2025, 5, 1), HistoryKind.REALIZED, D("-8000")),
+    HistoryEvent(date(2025, 7, 1), HistoryKind.DIVIDEND, D("1200")),
+]
+
+
+def test_history_points_accumulate_deposit_and_cost_value():
+    assert history_points(HIST) == [
+        (date(2024, 3, 1), D("100000"), D("100000")),
+        (date(2024, 6, 1), D("100000"), D("104980")),
+        (date(2025, 2, 1), D("70000"), D("74980")),
+        (date(2025, 5, 1), D("70000"), D("66980")),
+        (date(2025, 7, 1), D("70000"), D("68180")),
+    ]
+
+
+def test_merge_history_only_uses_points_before_start():
+    daily = [(date(2025, 7, 1), D("70000"), D("1"), D("2"), D("69000"))]
+    merged = merge_history(history_points(HIST), daily, start=date(2025, 7, 1))
+    early = [date(2024, 3, 1), date(2024, 6, 1), date(2025, 2, 1), date(2025, 5, 1)]
+    assert [r[0] for r in merged] == [*early, date(2025, 7, 1)]
+    assert merged[0][2] is None and merged[0][3] is None  # 記帳前沒有剩餘資金、市值拆分
+    assert merged[-1] == daily[0]
+    # 還沒有每日紀錄時，全部歷年點都用
+    assert len(merge_history(history_points(HIST), [], start=None)) == 5
+
+
+def test_yearly_gains_sum_to_total_return_and_exclude_deposits():
+    rows = merge_history(history_points(HIST), [], start=None)
+    today = date(2026, 3, 10)
+    equity, deposit = D("90000"), D("80000")  # 2026 年又投入 10,000
+    years = yearly_gains(rows, today, equity, deposit)
+    assert [y.year for y in years] == [2026, 2025, 2024]
+    by = {y.year: y for y in years}
+    assert by[2024].gain == D("4980")  # 104,980 − 0 − 100,000
+    assert by[2025].gain == D("-6800")  # 68,180 − 104,980 −（−30,000）
+    assert by[2026].gain == D("11820")  # 90,000 − 68,180 − 10,000
+    assert sum(y.gain for y in years) == equity - deposit
+    # 2024 年初 0：從第一次入金（3/1）算起，以入金當下的 100,000 為分母
+    assert by[2024].pct == D("4980") / D("100000") * 100
+    # 2025：年初 104,980，2/1 提出 30,000（之後還剩 333 天 ÷ 全年 364 天）
+    assert by[2025].pct == D("-6800") / (D("104980") + D("-30000") * (D(333) / D(364))) * 100
+    assert by[2025].net_flow == D("-30000")
+
+
+def test_yearly_gains_ignores_rows_from_today_and_later():
+    rows = [(date(2026, 3, 9), D("100"), None, None, D("100")), (date(2026, 3, 10), D("100"), None, None, D("999"))]
+    (only,) = yearly_gains(rows, date(2026, 3, 10), D("120"), D("100"))
+    assert only.gain == D("20")
+
+
+def test_prestart_gain_moves_past_profit_from_deposit_to_return_without_touching_cash():
+    start = T0.replace(hour=8)
+    flows = [
+        CashFlow("o1", CashFlowKind.DEPOSIT, D("900000"), start),  # 期初餘額
+        CashFlow("opening-x-2330-1", CashFlowKind.DEPOSIT, D("300000"), start),  # 期初持股成本
+        CashFlow("later", CashFlowKind.DEPOSIT, D("50000"), start.replace(day=8)),  # 之後才投入，不算期初
+    ]
+    when, amount = prestart_gain_amount(flows, history_net_deposit=D("990000"))
+    assert when == start and amount == D("210000")
+    adj = CashFlow("prestart-gain", CashFlowKind.PRESTART_GAIN, amount, when)
+    s0 = build_snapshot(flows, [], {}, as_of=datetime(2026, 12, 9))
+    s1 = build_snapshot([*flows, adj], [], {}, as_of=datetime(2026, 12, 9))
+    assert s1.cash == s0.cash
+    assert s1.total_equity == s0.total_equity
+    assert s1.net_deposit == s0.net_deposit - amount
+    assert s1.total_return == s0.total_return + amount
+    assert s1.prestart_gain == amount
+    # 期初價值小於歷年本金（記帳前賠錢）時是負數
+    assert prestart_gain_amount(flows, D("1300000"))[1] == D("-100000")
+    assert prestart_gain_amount([], D("1")) is None
+
+
+def test_weighted_gain_uses_capital_before_and_after_each_deposit():
+    # 年初 100 萬；7/2 再投入 100 萬（之後剩 182 天，全年 364 天，約一半）；年底 230 萬
+    start = (date(2026, 1, 1), D("1000000"), D("1000000"))
+    mid = [(date(2026, 7, 2), D("2000000"), D("2050000"))]
+    end = (date(2026, 12, 31), D("2000000"), D("2300000"))
+    gain, pct = weighted_gain(start, mid, end)
+    assert gain == D("300000")
+    assert pct == D("300000") / (D("1000000") + D("1000000") * D(182) / D(364)) * 100  # 平均資金 150 萬 → 20%
+    # 整年沒有進出：以年初資金為分母
+    assert weighted_gain(start, [], (date(2026, 12, 31), D("1000000"), D("1100000"))) == (D("100000"), D("10"))
+    # 期初 0：從第一筆入金當天算起，等於以入金當下的本金為分母
+    first = [(date(2026, 11, 25), D("133000"), D("133000"))]
+    g, p = weighted_gain((date(2026, 1, 1), D(0), D(0)), first, (date(2026, 12, 31), D("133000"), D("131003")))
+    assert g == D("-1997") and p == D("-1997") / D("133000") * 100
+    # 年初入金（期初點當天）也算進平均資金
+    jan1 = [(date(2026, 1, 1), D("1500000"), D("1500000"))]
+    assert weighted_gain(start, jan1, (date(2026, 12, 31), D("1500000"), D("1500000")))[1] == D(0)

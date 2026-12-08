@@ -16,8 +16,11 @@ from pathlib import Path
 from mymoney.models import (
     MANUAL_ID_PREFIX,
     OPENING_ID_PREFIX,
+    PRESTART_GAIN_ID,
     CashFlow,
     CashFlowKind,
+    HistoryEvent,
+    HistoryKind,
     PortfolioSnapshot,
     Side,
     Trade,
@@ -99,6 +102,28 @@ _MIGRATIONS: list[list[str]] = [
             PRIMARY KEY (broker, month)
         )""",
     ],
+    # v4 → v5：本金異動加「記帳前累計損益」PRESTART_GAIN；新增記帳前歷年明細
+    [
+        "ALTER TABLE cash_flows RENAME TO cash_flows_v4",
+        """CREATE TABLE cash_flows (
+            flow_id     TEXT PRIMARY KEY,
+            kind        TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW', 'DIVIDEND', 'FEE_REBATE',
+                                                      'PRESTART_GAIN')),
+            amount      TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            note        TEXT NOT NULL DEFAULT ''
+        )""",
+        "INSERT INTO cash_flows SELECT flow_id, kind, amount, occurred_at, note FROM cash_flows_v4",
+        "DROP TABLE cash_flows_v4",
+        """CREATE TABLE history_events (
+            seq    INTEGER PRIMARY KEY,
+            day    TEXT NOT NULL,
+            kind   TEXT NOT NULL CHECK (kind IN ('DEPOSIT', 'WITHDRAW', 'REALIZED', 'DIVIDEND', 'REBATE',
+                                                 'INTEREST', 'OTHER')),
+            amount TEXT NOT NULL,
+            note   TEXT NOT NULL DEFAULT ''
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -163,7 +188,10 @@ class Storage:
         return cur.rowcount == 1
 
     def _insert_cash_flow(self, flow: CashFlow, replace: bool = False) -> bool:
-        if flow.amount <= 0:
+        if flow.kind is CashFlowKind.PRESTART_GAIN:
+            if flow.amount == 0:
+                raise ValueError("記帳前累計損益為 0 時不需要記錄")
+        elif flow.amount <= 0:
             raise ValueError("金額必須為正數，方向由類型決定")
         verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
         cur = self._conn.execute(
@@ -313,6 +341,47 @@ class Storage:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM cash_flows WHERE flow_id = ?", (flow_id,))
         return cur.rowcount == 1
+
+    # ---- 記帳前歷年明細 ----
+    def list_history_events(self) -> list[HistoryEvent]:
+        with self._lock:
+            rows = self._conn.execute("SELECT day, kind, amount, note FROM history_events ORDER BY day, seq").fetchall()
+        return [HistoryEvent(date.fromisoformat(r[0]), HistoryKind(r[1]), Decimal(r[2]), r[3]) for r in rows]
+
+    def import_history(self, events: Iterable[HistoryEvent], prestart: CashFlow | None) -> None:
+        """在同一個交易內：換掉全部歷年明細、寫入（或移除）記帳前累計損益。
+
+        已存的走勢紀錄裡，記帳前累計損益之後的投入成本一起修正（先撤銷舊金額再套用新金額），
+        今日損益與走勢才不會出現假的跳動。重複匯入同一份明細結果相同。
+        """
+        if prestart is not None and (
+            prestart.flow_id != PRESTART_GAIN_ID or prestart.kind is not CashFlowKind.PRESTART_GAIN
+        ):
+            raise ValueError("記帳前累計損益的編號與類型不正確")
+        with self._lock, self._conn:
+            old = self._conn.execute(
+                "SELECT amount, occurred_at FROM cash_flows WHERE flow_id = ?", (PRESTART_GAIN_ID,)
+            ).fetchone()
+            self._conn.execute("DELETE FROM history_events")
+            self._conn.executemany(
+                "INSERT INTO history_events (day, kind, amount, note) VALUES (?,?,?,?)",
+                [(e.day.isoformat(), e.kind.value, str(e.amount), e.note) for e in events],
+            )
+            self._conn.execute("DELETE FROM cash_flows WHERE flow_id = ?", (PRESTART_GAIN_ID,))
+            if old is not None:
+                self._shift_net_deposit(datetime.fromisoformat(old[1]), Decimal(old[0]))
+            if prestart is not None:
+                self._insert_cash_flow(prestart)
+                self._shift_net_deposit(prestart.occurred_at, -prestart.amount)
+
+    def _shift_net_deposit(self, since: datetime, delta: Decimal) -> None:
+        rows = self._conn.execute(
+            "SELECT as_of, net_deposit FROM equity_history WHERE as_of >= ?", (since.isoformat(),)
+        ).fetchall()
+        self._conn.executemany(
+            "UPDATE equity_history SET net_deposit = ? WHERE as_of = ?",
+            [(str(Decimal(dep) + delta), as_of) for as_of, dep in rows],
+        )
 
     # ---- 本金價值歷史 ----
     def save_snapshot(self, s: PortfolioSnapshot) -> None:

@@ -1,5 +1,6 @@
-"""儀表板實際執行測試（Streamlit AppTest）：模擬券商 + 模擬報價，確認畫面能跑完且數字出現。"""
+"""儀表板實際執行測試（Streamlit AppTest）：模擬券商 + 模擬報價，確認一頁式畫面與各彈出視窗都能正常運作。"""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -21,35 +22,119 @@ def env(monkeypatch, tmp_path):
     st.cache_resource.clear()
 
 
+def _html(at: AppTest) -> str:
+    return "\n".join(m.value for m in at.markdown)
+
+
+def _metric_value(at: AppTest, name: str) -> int:
+    m = re.search(rf"data-metric='{re.escape(name)}'>([^<]+)<", _html(at))
+    assert m is not None, f"找不到指標 {name}"
+    return int(m.group(1).replace(",", ""))
+
+
 def test_dashboard_renders_and_accepts_deposit(env):
     at = AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
-    labels = [m.label for m in at.metric]
-    assert labels[:4] == ["總價值", "總價值（扣除尚未退回的折讓）", "剩餘資金", "持股市值"]
+    html = _html(at)
+    for label in (
+        "總價值（含待退折讓）",
+        "不含本月折讓",
+        "今日損益",
+        "總損益",
+        "剩餘資金",
+        "持股市值",
+        "投入成本",
+        "各年合計",
+    ):
+        assert label in html
 
-    def cash() -> int:
-        return int(next(m for m in at.metric if m.label == "剩餘資金").value.replace(",", ""))
-
-    before = cash()
-    form_amount = next(n for n in at.number_input if n.label == "金額（元）")
-    form_amount.set_value(3_000_000)
+    before = _metric_value(at, "cash")
+    equity_before = _metric_value(at, "total_equity")
+    at.button(key="open_cash_modal").click().run()
+    assert not at.exception
+    next(n for n in at.number_input if n.label == "金額（元）").set_value(3_000_000)
     next(b for b in at.button if b.label == "記錄").click()
     at.run()
     assert not at.exception
-    assert cash() - before == 3_000_000
+    assert _metric_value(at, "cash") - before == 3_000_000
+    assert _metric_value(at, "total_equity") - equity_before == 3_000_000
+    assert _metric_value(at, "net_deposit") >= 3_000_000
 
 
-def test_every_sidebar_page_renders(env):
+def test_chart_ranges_feed_tabs_and_dialogs(env):
     at = AppTest.from_file(APP, default_timeout=30).run()
-    nav = at.sidebar.radio[0]
-    pages = ["持股", "本金走勢", "成交紀錄", "本金異動"]
-    assert [o.split("　")[-1] for o in nav.options] == pages
-    for name in pages:
-        at.sidebar.radio[0].set_value(name)  # 每次執行後元件會重建，要重新取
-        at.run()
-        assert not at.exception, name
-        assert any("### " in m.value and name in m.value for m in at.markdown), name  # 標題換成該頁
-    # 本金走勢：有每日紀錄時顯示年度損益
-    at.sidebar.radio[0].set_value("本金走勢")
-    at.run()
-    assert any(m.label == "年度損益（扣除本金進出）" for m in at.metric)
+    assert not at.exception
+
+    for rng in ("3M", "今年", "全部", "1M"):
+        at.segmented_control(key="chart_range").set_value(rng).run()
+        assert not at.exception
+
+    # 近期成交：全部成交彈窗與篩選元件
+    at.button(key="open_feed_all").click().run()
+    assert not at.exception
+    assert any(s.key == "trade_broker_filter" for s in at.selectbox)
+    assert any(t.key == "trade_symbol_filter" for t in at.text_input)
+
+    # 本金與股利：切換分頁後開全部紀錄
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.segmented_control(key="feed_tab").set_value("本金與股利").run()
+    assert not at.exception
+    at.button(key="open_feed_all").click().run()
+    assert not at.exception
+
+    # 帳戶與對帳彈窗：不輸出機密設定欄位
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key="open_accounts").click().run()
+    assert not at.exception
+    rendered = _html(at) + "\n".join(c.value for c in at.caption)
+    assert "帳本與券商庫存核對" in rendered
+    assert "password" not in rendered.lower()
+    assert "cert_path" not in rendered.lower()
+
+
+def test_lifetime_history_yearly_pnl_and_full_chart(env, tmp_path):
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    from mymoney.models import CashFlow, CashFlowKind, HistoryEvent, HistoryKind
+    from mymoney.quotes.mock import MockQuotes
+    from mymoney.service import Tracker
+    from mymoney.storage import Storage
+
+    at = AppTest.from_file(APP, default_timeout=30).run()  # 第一次開啟：建立模擬帳本與期初本金
+    assert not at.exception
+    st = Storage(tmp_path / "app.db")
+    start = datetime.combine(date.today(), datetime.min.time())
+    st.add_cash_flow(CashFlow("o1", CashFlowKind.DEPOSIT, Decimal("150000"), start, "期初餘額"))
+    tracker = Tracker(st, [], MockQuotes())
+    events = [
+        HistoryEvent(date(2023, 9, 1), HistoryKind.DEPOSIT, Decimal("100000")),
+        HistoryEvent(date(2024, 6, 3), HistoryKind.REALIZED, Decimal("12000")),
+        HistoryEvent(date(2025, 4, 1), HistoryKind.REALIZED, Decimal("-3000")),
+    ]
+    tracker.apply_history_import(tracker.plan_history_import(events))
+    st.close()
+
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert _metric_value(at, "net_deposit") == 100_000
+    total = _metric_value(at, "total_return")
+    years = [_metric_value(at, f"pnl_{y}") for y in (2023, 2024, 2025, 2026)]
+    assert years[1:3] == [12_000, -3_000]
+    assert sum(years) == total  # 各年度加總＝總損益
+    at.segmented_control(key="chart_range").set_value("全部").run()
+    assert not at.exception
+    assert "記帳前以成本計" in _html(at)
+    at.segmented_control(key="pnl_tab").set_value("報酬拆解").run()
+    assert not at.exception
+    assert "記帳前" in _html(at)
+
+
+def test_privacy_mode_hides_amounts(env):
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key="toggle_privacy").click().run()
+    assert not at.exception
+    assert "••••••" in _html(at)
+    at.button(key="toggle_privacy").click().run()
+    assert not at.exception
+    assert "••••••" not in _html(at)

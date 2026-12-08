@@ -9,16 +9,17 @@
 3. [docs/DESIGN.md](docs/DESIGN.md)：分層架構、核心規則、本金與手續費計算、SQLite 資料表（v4）、成交序號與「待實測確認」清單。
 4. [docs/SETUP.md](docs/SETUP.md)：環境安裝、`.env` 設定、台新／凱基憑證與連線設定、每日使用與排程。
 
-## 二、目前進度與狀態（2026-12-07）
+## 二、目前進度與狀態（2026-12-08）
 - **核心定位**：只讀不下單的台股帳務與本金即時儀表板（Streamlit + SQLite）。金額一律使用 `Decimal`，快照不使用未來資料，券商只呼叫登入、查成交、查庫存、查對帳單、取報價與登出。
-- **測試與品質檢查**：`pytest -q` 94 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
+- **測試與品質檢查**：`pytest -q` 115 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
 - **已完成項目**：
   - **帳本與手續費計算（Implemented）**：平均成本法、已實現／未實現損益、現金股利、`as_of` 時間截斷；支援日扣／月退手續費折讓、最低手續費（整股 20 元／零股 1 元）、ETF／債券 ETF／手動當沖稅率；支援開始記帳前已付但隔月才退的 `prestart_fees` 計算。
-  - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v4`（`trades`、`cash_flows`、`equity_history`、`sync_state`、`prestart_fees`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
+  - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v5`（`trades`、`cash_flows`、`equity_history`、`sync_state`、`prestart_fees`、`history_events`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
   - **報價來源（Verified，2026-12-07）**：證交所公開即時報價（`mis.twse.com.tw`，上市／上櫃／ETF 實測可取價，更新間隔下限 5 秒）。
   - **台新 `taishin_sdk 1.0.2`（Implemented）**：2026-12-07 正式環境登入、查今日成交、查庫存、對帳單回補（近 60 天 70 筆成交，序號不重複）及期初持股自動匯入（於資料庫複本實測，對帳差異歸零）。
   - **凱基 `kgisuperpy 2.1.4`（Implemented）**：2026-12-07 正式環境登入（CA 憑證驗證通過）、`set_Account` 選取證券帳號、查今日成交、查庫存（目前無持股）、對帳單回補（近 60 天 44 筆成交）；期初持股匯入尚未實作。
-  - **Streamlit 儀表板與 CLI（Implemented）**：左側精簡為 4 個分頁（持股明細、本金走勢（每日折線＋年度切換）、成交紀錄、本金異動）；上方顯示總價值、剩餘資金、持股市值與「立即更新」「＋ 修改本金」按鈕（已移除手動新增成交）；提供 `scripts/check_connection.py`（預設遮蔽個資）與 `scripts/sync_once.py`（適合排程）。
+  - **Streamlit 儀表板與 CLI（Implemented）**：一頁式深色畫面（1440×810 不捲動）：主數字列（總價值、今日損益、總損益、剩餘資金、持股市值、投入成本）、總價值走勢（1M／3M／今年／全部）、持股、損益卡（各年度／報酬拆解）、近期成交與本金、帳戶與對帳；提供 `scripts/check_connection.py`（預設遮蔽個資）、`scripts/sync_once.py`（適合排程）與 `scripts/import_history.py`（記帳前歷年明細）。
+  - **記帳前歷年明細（Implemented，2026-12-08 已匯入實際資料庫）**：由 2021～2026 銀行交割戶明細與券商已實現損益整理成 `data/history_events.csv`（788 筆，不進 Git），歷年本金 990,758（依使用者提供的銀行實核清單）、記帳前累計損益 237,365；匯入前的資料庫備份在 `data/mymoney-before-history-*.db`。記帳前走勢以成本計。
 
 ## 三、這台電腦的環境與注意事項
 - **系統與套件**：Windows 10+、Python 3.12+、uv 管理 `.venv` 與 `uv.lock`；正式 SQLite 資料在 `data/mymoney.db`（不進 Git）。
@@ -45,4 +46,4 @@
 ## 六、建議的下一步
 1. 在下一筆真實交易日成交發生時，透過對帳提示與 `scripts/check_connection.py` 核對 [docs/DESIGN.md「待實測確認」](docs/DESIGN.md#待實測確認) 的剩餘欄位，並觀察真實跨日對帳單定稿是否正常。
 2. 依需求於 Windows 工作排程器設定每日盤後執行 `uv run python scripts/sync_once.py`；並留意凱基 CA 憑證於 **2027-01-01** 到期前完成展延。
-3. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳，以及未開程式日子的歷史每日淨值補算。
+3. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳，以及未開程式日子的歷史每日淨值補算；記帳前走勢若要改用市值，需要當時持股與歷史收盤價。2026/12/03～12/06 沒有銀行明細，若期間有出入金要補進歷年明細 CSV 再匯入一次。

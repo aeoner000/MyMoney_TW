@@ -7,8 +7,8 @@ import pytest
 
 from mymoney.config import ConfigError, load_settings
 from mymoney.fees import FeeSchedule
-from mymoney.manual import make_cash_flow, make_manual_trade
-from mymoney.models import CashFlowKind, Side
+from mymoney.manual import make_cash_flow, make_manual_trade, parse_history_csv
+from mymoney.models import CashFlowKind, HistoryKind, Side
 
 NOW = datetime(2026, 12, 7, 9, 0)
 
@@ -110,3 +110,28 @@ def test_rebate_day_setting(monkeypatch):
     monkeypatch.setenv("TAISHIN_FEE_REBATE_DAY", "31")
     with pytest.raises(ConfigError):
         load_settings(env_file=None)
+
+
+def test_parse_history_csv():
+    text = '\ufeffdate,kind,amount,note\n2024-03-01,deposit,"100,000",郵局轉入\n2024-06-01,REALIZED,-322.88,\n'
+    events = parse_history_csv(text)
+    assert [(e.day.isoformat(), e.kind, e.amount, e.note) for e in events] == [
+        ("2024-03-01", HistoryKind.DEPOSIT, Decimal("100000"), "郵局轉入"),
+        ("2024-06-01", HistoryKind.REALIZED, Decimal("-322.88"), ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "msg"),
+    [
+        ("day,kind,amount,note\n2024-01-01,DEPOSIT,1,\n", "欄位名稱"),
+        ("date,kind,amount,note\n2024-13-01,DEPOSIT,1,\n", "第 2 列"),
+        ("date,kind,amount,note\n2024-01-01,BONUS,1,\n", "第 2 列"),
+        ("date,kind,amount,note\n2024-01-01,DEPOSIT,abc,\n", "第 2 列"),
+        ("date,kind,amount,note\n2024-01-01,WITHDRAW,-5,\n", "大於 0"),
+        ("date,kind,amount,note\n", "沒有任何明細"),
+    ],
+)
+def test_parse_history_csv_rejects_bad_rows(text, msg):
+    with pytest.raises(ValueError, match=msg):
+        parse_history_csv(text)

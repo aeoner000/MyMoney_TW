@@ -4,11 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from mymoney.fees import FeeSchedule, rebate_amount, rebate_rate
-from mymoney.models import AUTO_REBATE_PREFIX, CashFlow, CashFlowKind, PortfolioSnapshot, Position, Quote, Side, Trade
+from mymoney.models import (
+    AUTO_REBATE_PREFIX,
+    CashFlow,
+    CashFlowKind,
+    HistoryEvent,
+    PortfolioSnapshot,
+    Position,
+    Quote,
+    Side,
+    Trade,
+)
 
 
 class LedgerError(ValueError):
@@ -47,6 +57,7 @@ def build_snapshot(
     cash = sum((f.cash_change for f in flows), Decimal(0))
     dividends = sum((f.amount for f in flows if f.kind is CashFlowKind.DIVIDEND), Decimal(0))
     rebates = sum((f.amount for f in flows if f.kind is CashFlowKind.FEE_REBATE), Decimal(0))
+    prestart = sum((f.amount for f in flows if f.kind is CashFlowKind.PRESTART_GAIN), Decimal(0))
     realized = Decimal(0)
     holdings: dict[str, _Holding] = {}
 
@@ -86,6 +97,7 @@ def build_snapshot(
         dividend_income=dividends,
         fee_rebates=rebates,
         rebate_receivable=rebate_receivable,
+        prestart_gain=prestart,
     )
 
 
@@ -153,3 +165,151 @@ def monthly_rebates(
             )
         )
     return out
+
+
+def period_gain(
+    start_equity: Decimal, start_deposit: Decimal, end_equity: Decimal, end_deposit: Decimal
+) -> tuple[Decimal, Decimal | None]:
+    """期間損益：總價值變動扣掉期間的本金進出。
+
+    報酬率用簡單 Dietz 法：損益 ÷（期初總價值 + 期間本金淨投入的一半），期間中途大筆入金時不會被高估；
+    分母不大於 0 時不算報酬率。
+    """
+    flow = end_deposit - start_deposit
+    gain = (end_equity - start_equity) - flow
+    base = start_equity + flow / 2
+    return gain, (gain / base * 100 if base > 0 else None)
+
+
+def change_since_previous_day(
+    daily: Iterable[tuple[date, Decimal, Decimal, Decimal, Decimal]],
+    today: date,
+    equity: Decimal,
+    deposit: Decimal,
+) -> tuple[Decimal, Decimal | None] | None:
+    """今日損益：以今天之前最後一個有紀錄日（每日最後一筆）為基準；沒有更早的紀錄時回傳 None。
+
+    daily：storage.daily_equity() 的（日期, 投入成本, 剩餘資金, 持股市值, 總價值），今天以後的紀錄不使用。
+    """
+    base: tuple[Decimal, Decimal] | None = None
+    for day, dep, _cash, _mv, eq in sorted(daily, key=lambda row: row[0]):
+        if day < today:
+            base = (eq, dep)
+    if base is None:
+        return None
+    return period_gain(base[0], base[1], equity, deposit)
+
+
+def rebate_for_month(rebates: Iterable[MonthlyRebate], as_of: datetime) -> Decimal:
+    """as_of 所在月份的成交產生、還沒退回的手續費折讓合計（月退制）。"""
+    month = f"{as_of:%Y-%m}"
+    return sum((r.amount for r in rebates if r.month == month), Decimal(0))
+
+
+# ---- 歷年走勢與各年度損益 ----
+DailyRow = tuple[date, Decimal, Decimal | None, Decimal | None, Decimal]  # 日期, 投入成本, 剩餘資金, 持股市值, 總價值
+
+
+def history_points(events: Iterable[HistoryEvent]) -> list[tuple[date, Decimal, Decimal]]:
+    """記帳前每個有事件的日子收盤後的（日期, 累計投入本金, 成本口徑總價值）。"""
+    by_day: dict[date, tuple[Decimal, Decimal]] = {}
+    for e in events:
+        dep, eq = by_day.get(e.day, (Decimal(0), Decimal(0)))
+        by_day[e.day] = (dep + e.deposit_change, eq + e.equity_change)
+    out: list[tuple[date, Decimal, Decimal]] = []
+    dep_total = eq_total = Decimal(0)
+    for day in sorted(by_day):
+        dep_total += by_day[day][0]
+        eq_total += by_day[day][1]
+        out.append((day, dep_total, eq_total))
+    return out
+
+
+def merge_history(
+    history: Iterable[tuple[date, Decimal, Decimal]], daily: Iterable[DailyRow], start: date | None
+) -> list[DailyRow]:
+    """把記帳前的歷年走勢接在記帳後的每日紀錄前面。
+
+    start：開始記帳的日子；記帳前的點只取 start 之前，避免和記帳後的紀錄重疊。
+    記帳前沒有剩餘資金、持股市值的拆分，這兩欄是 None。
+    """
+    rows = list(daily)
+    cut = start or (rows[0][0] if rows else None)
+    early: list[DailyRow] = [(d, dep, None, None, eq) for d, dep, eq in history if cut is None or d < cut]
+    return early + rows
+
+
+Point = tuple[date, Decimal, Decimal]  # 日期, 投入成本, 總價值
+
+
+def weighted_gain(start: Point, points: Iterable[Point], end: Point) -> tuple[Decimal, Decimal | None]:
+    """期間損益與報酬率（修正 Dietz 法：以期間平均投入的資金為分母）。
+
+    損益 =（期末總價值 − 期初總價值）−（期末投入成本 − 期初投入成本）
+    平均資金 = 期初總價值 + Σ 每筆本金進出 × 該筆之後剩下的天數 ÷ 期間天數
+    例：年初 100 萬，7/1 再投入 100 萬 → 上半年以 100 萬、下半年以 200 萬計，平均約 150 萬。
+    期初總價值為 0（第一次入金的那一期）時，期間從第一筆入金那天算起，等於以入金當下的本金計。
+    本金進出的日期取自走勢中投入成本有變動的那一天（points 是期間內的點，期初點本身不要再放進來）；
+    平均資金不大於 0 時不算報酬率。
+    """
+    s_day, s_dep, s_eq = start
+    e_day, e_dep, e_eq = end
+    seq = sorted((p for p in points if s_day <= p[0] <= e_day), key=lambda p: p[0])
+    flows: list[tuple[date, Decimal]] = []
+    prev = s_dep
+    for day, dep, _eq in [*seq, end]:
+        if dep != prev:
+            flows.append((day, dep - prev))
+            prev = dep
+    gain = (e_eq - s_eq) - (e_dep - s_dep)
+    if s_eq == 0 and flows:
+        s_day = flows[0][0]
+    span = (e_day - s_day).days
+    base = s_eq + sum(
+        (f * (Decimal((e_day - d).days) / span if span > 0 else Decimal(1)) for d, f in flows), Decimal(0)
+    )
+    return gain, (gain / base * 100 if base > 0 else None)
+
+
+@dataclass(frozen=True, slots=True)
+class YearGain:
+    year: int
+    gain: Decimal  # 年底（今年用現在）總價值 − 年初總價值 − 當年本金淨投入
+    pct: Decimal | None  # 修正 Dietz 報酬率（以當年平均投入資金為分母，見 weighted_gain）
+    start_equity: Decimal
+    end_equity: Decimal
+    net_flow: Decimal  # 當年本金淨投入（投入 − 提出）
+
+
+def yearly_gains(rows: Iterable[DailyRow], today: date, equity: Decimal, deposit: Decimal) -> list[YearGain]:
+    """各年度損益（新到舊）。rows 是 merge_history 的結果；今天以後的紀錄不使用，今天以現在的值計。
+
+    年初＝前一年最後一個點（第一年從 0 開始），年底＝當年最後一個點（今年用現在）。
+    各年度損益加總等於總報酬（總價值 − 投入成本），因為起點是 0。
+    """
+    points = [(d, dep, eq) for d, dep, _c, _m, eq in sorted(rows, key=lambda r: r[0]) if d < today]
+    points.append((today, deposit, equity))
+    out: list[YearGain] = []
+    for year in range(points[0][0].year, today.year + 1):
+        before = [p for p in points if p[0].year < year]
+        inside = [p for p in points if p[0].year == year]
+        s_dep, s_eq = (before[-1][1], before[-1][2]) if before else (Decimal(0), Decimal(0))
+        start = (date(year, 1, 1), s_dep, s_eq)
+        last = inside[-1] if inside else (date(year, 12, 31), s_dep, s_eq)
+        end_day = today if year == today.year else date(year, 12, 31)
+        gain, pct = weighted_gain(start, inside, (end_day, last[1], last[2]))
+        out.append(YearGain(year, gain, pct, s_eq, last[2], last[1] - s_dep))
+    return out[::-1]
+
+
+def prestart_gain_amount(flows: Iterable[CashFlow], history_net_deposit: Decimal) -> tuple[datetime, Decimal] | None:
+    """記帳前累計損益：期初本金（開始記帳那一刻的投入本金與期初持股成本）減去歷年實際投入的本金。
+
+    回傳（開始記帳的時間, 金額）；沒有任何本金紀錄時回傳 None。
+    """
+    base = [f for f in flows if f.kind is not CashFlowKind.PRESTART_GAIN]
+    if not base:
+        return None
+    start = min(f.occurred_at for f in base)
+    opening = sum((f.deposit_change for f in base if f.occurred_at == start), Decimal(0))
+    return start, opening - history_net_deposit

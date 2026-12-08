@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 
 MANUAL_ID_PREFIX = "manual-"  # 手動輸入的成交序號開頭；只有這類成交可以從畫面刪除
 AUTO_REBATE_PREFIX = "auto-rebate-"  # 系統依規則自動產生的手續費退佣（本金異動編號開頭）
 OPENING_ID_PREFIX = "opening-"  # 從券商庫存匯入的期初持股（成交序號與對應的本金異動編號開頭）
+PRESTART_GAIN_ID = "prestart-gain"  # 匯入歷年明細時產生的「記帳前累計損益」（只會有一筆）
 
 
 class Side(StrEnum):
@@ -22,6 +23,9 @@ class CashFlowKind(StrEnum):
     WITHDRAW = "WITHDRAW"  # 提出本金
     DIVIDEND = "DIVIDEND"  # 現金股利：增加現金，但不算投入本金
     FEE_REBATE = "FEE_REBATE"  # 手續費退佣（月退制券商每月退回的折扣差額）：增加現金，不算投入本金
+    # 記帳前累計損益：期初餘額與期初持股裡屬於過去賺（正）或賠（負）的部分。
+    # 不動到現金，只把它從投入成本移到總報酬；金額可為負數。
+    PRESTART_GAIN = "PRESTART_GAIN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,23 +84,67 @@ class BrokerPosition:
 class CashFlow:
     flow_id: str
     kind: CashFlowKind
-    amount: Decimal  # 一律正數，方向由 kind 決定
+    amount: Decimal  # 正數，方向由 kind 決定；只有 PRESTART_GAIN 可為負數（記帳前賠錢）
     occurred_at: datetime
     note: str = ""
 
     @property
     def cash_change(self) -> Decimal:
-        return -self.amount if self.kind is CashFlowKind.WITHDRAW else self.amount
+        match self.kind:
+            case CashFlowKind.WITHDRAW:
+                return -self.amount
+            case CashFlowKind.PRESTART_GAIN:
+                return Decimal(0)
+        return self.amount
 
     @property
     def deposit_change(self) -> Decimal:
-        """對「投入本金」的影響；股利、退佣是投資收益，不算投入。"""
+        """對「投入本金」的影響；股利、退佣是投資收益，不算投入；記帳前累計損益從投入成本扣出。"""
         match self.kind:
             case CashFlowKind.DEPOSIT:
                 return self.amount
-            case CashFlowKind.WITHDRAW:
+            case CashFlowKind.WITHDRAW | CashFlowKind.PRESTART_GAIN:
                 return -self.amount
         return Decimal(0)
+
+
+class HistoryKind(StrEnum):
+    """記帳前歷年明細（從銀行交割戶明細與券商已實現損益整理）的事件種類。"""
+
+    DEPOSIT = "DEPOSIT"  # 從外部存入交割戶的本金
+    WITHDRAW = "WITHDRAW"  # 從交割戶提出到外部的本金
+    REALIZED = "REALIZED"  # 已實現損益（依成交日）
+    DIVIDEND = "DIVIDEND"  # 現金股利
+    REBATE = "REBATE"  # 手續費折讓（退回日）
+    INTEREST = "INTEREST"  # 交割戶存款利息
+    OTHER = "OTHER"  # 其他收支：抽籤手續費、轉帳手續費、退稅等
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryEvent:
+    """開始記帳前的一筆歷年事件。
+
+    記帳前沒有每天的持股市值，所以那段期間的總價值以成本計：投入本金 + 累計已實現損益與其他收支。
+    """
+
+    day: date
+    kind: HistoryKind
+    amount: Decimal  # DEPOSIT、WITHDRAW 為正數；其他種類為帶正負號的損益
+    note: str = ""
+
+    @property
+    def deposit_change(self) -> Decimal:
+        match self.kind:
+            case HistoryKind.DEPOSIT:
+                return self.amount
+            case HistoryKind.WITHDRAW:
+                return -self.amount
+        return Decimal(0)
+
+    @property
+    def equity_change(self) -> Decimal:
+        """對（成本口徑）總價值的影響：本金進出與損益都會改變總價值。"""
+        return -self.amount if self.kind is HistoryKind.WITHDRAW else self.amount
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +189,7 @@ class PortfolioSnapshot:
     dividend_income: Decimal = Decimal(0)
     fee_rebates: Decimal = Decimal(0)  # 已退回（已加進剩餘資金）的手續費折讓
     rebate_receivable: Decimal = Decimal(0)  # 還沒到退回日的手續費折讓：不算剩餘資金，但算本金價值
+    prestart_gain: Decimal = Decimal(0)  # 記帳前累計損益（已從投入成本扣出，算進總報酬）
 
     @property
     def market_value(self) -> Decimal:

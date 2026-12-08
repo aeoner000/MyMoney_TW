@@ -1,11 +1,11 @@
 """同步流程測試：多來源、錯誤隔離、報價沿用、歷史節流、對帳。"""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from mymoney.brokers.mock import MockBroker
 from mymoney.config import Settings
-from mymoney.models import CashFlow, CashFlowKind, Quote, Side, Trade
+from mymoney.models import CashFlow, CashFlowKind, HistoryEvent, HistoryKind, Quote, Side, Trade
 from mymoney.quotes.mock import MockQuotes
 from mymoney.service import Tracker
 from mymoney.storage import Storage
@@ -162,3 +162,32 @@ def test_monthly_rebate_posted_on_pay_day_and_recalculated():
     st.delete_manual_trade("taishin", "manual-b")
     tracker.refresh()
     assert [f.amount for f in st.list_cash_flows() if f.kind is CashFlowKind.FEE_REBATE] == [Decimal("997")]
+
+
+def test_history_import_sets_lifetime_deposit_and_full_daily_series():
+    st = _storage()  # 期初本金 2,000,000 記在 NOW 08:00
+    tracker = Tracker(st, [], MockQuotes(), clock=Clock(NOW))
+    tracker.refresh()
+    events = [
+        HistoryEvent(date(2024, 5, 2), HistoryKind.DEPOSIT, Decimal("1500000")),
+        HistoryEvent(date(2025, 8, 1), HistoryKind.REALIZED, Decimal("480000")),
+        HistoryEvent(date(2026, 12, 7), HistoryKind.REALIZED, Decimal("1")),  # 開始記帳當天：不使用
+    ]
+    plan = tracker.plan_history_import(events)
+    assert plan.late_events == 1
+    assert plan.net_deposit == Decimal("1500000")
+    assert plan.cost_value == Decimal("1980000")
+    assert plan.prestart_gain == Decimal("500000")
+    tracker.apply_history_import(plan)
+
+    r = tracker.refresh()
+    s = r.snapshot
+    assert s.net_deposit == Decimal("1500000")
+    assert s.cash == Decimal("2000000")  # 剩餘資金不變
+    assert s.total_return == Decimal("500000")
+    rows = tracker.full_daily()
+    assert [row[0] for row in rows[:2]] == [date(2024, 5, 2), date(2025, 8, 1)]
+    assert rows[-1][0] == NOW.date() and rows[-1][1] == Decimal("1500000")  # 已存的走勢也改成新投入成本
+    years = {y.year: y.gain for y in tracker.yearly_gains(s)}
+    assert years == {2024: Decimal(0), 2025: Decimal("480000"), 2026: Decimal("20000")}
+    assert sum(years.values()) == s.total_return

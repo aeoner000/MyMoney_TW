@@ -1,13 +1,13 @@
 """SQLite 儲存測試：冪等寫入、Decimal 不失真、刪除限制、舊資料庫升級。"""
 
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
 
-from mymoney.models import CashFlow, CashFlowKind, Side, Trade
-from mymoney.storage import SCHEMA_VERSION, Storage
+from mymoney.models import CashFlow, CashFlowKind, HistoryEvent, HistoryKind, PortfolioSnapshot, Side, Trade
+from mymoney.storage import _BASE_SCHEMA, _MIGRATIONS, SCHEMA_VERSION, Storage
 
 NOW = datetime(2026, 12, 7, 13, 30)
 
@@ -104,3 +104,56 @@ def test_daily_equity_keeps_last_record_per_day_and_filters_year():
     days = st.daily_equity(2026)
     assert [(d[0].day, d[4]) for d in days] == [(2, Decimal(110)), (5, Decimal(120))]
     assert len(st.daily_equity()) == 3
+
+
+def test_upgrade_from_version_4_adds_prestart_gain_and_history(tmp_path):
+    """v4 資料庫（cash_flows 不允許 PRESTART_GAIN、沒有 history_events）升級後保留舊資料。"""
+    db = tmp_path / "v4.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(_BASE_SCHEMA)
+    for step in _MIGRATIONS[:4]:
+        for sql in step:
+            conn.execute(sql)
+    conn.execute("PRAGMA user_version = 4")
+    conn.execute("INSERT INTO cash_flows VALUES ('f1','DEPOSIT','1000','2026-12-07T08:00:00','期初')")
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("INSERT INTO cash_flows VALUES ('p','PRESTART_GAIN','1','2026-12-07T08:00:00','')")
+    conn.close()
+
+    st = Storage(db)
+    assert st.schema_version == SCHEMA_VERSION
+    assert st.list_cash_flows()[0].note == "期初"
+    assert st.add_cash_flow(CashFlow("prestart-gain", CashFlowKind.PRESTART_GAIN, Decimal("-5"), NOW))
+    assert st.list_history_events() == []
+
+
+def test_import_history_replaces_events_and_shifts_saved_deposit_idempotently():
+    st = Storage(":memory:")
+    start = datetime(2026, 12, 7, 8, 0)
+    st.add_cash_flow(CashFlow("o1", CashFlowKind.DEPOSIT, Decimal("1000"), start))
+    before = PortfolioSnapshot(datetime(2026, 12, 6, 13, 30), Decimal("1000"), Decimal(0), (), Decimal(0))
+    after = PortfolioSnapshot(datetime(2026, 12, 7, 13, 30), Decimal("1000"), Decimal("1000"), (), Decimal(0))
+    st.save_snapshot(before)
+    st.save_snapshot(after)
+    events = [HistoryEvent(date(2025, 1, 2), HistoryKind.DEPOSIT, Decimal("700"), "x")]
+
+    def prestart(amount):
+        return CashFlow("prestart-gain", CashFlowKind.PRESTART_GAIN, Decimal(amount), start)
+
+    for _ in range(2):  # 重複匯入結果相同
+        st.import_history(events, prestart("300"))
+    assert st.list_history_events() == events
+    deposits = [row[1] for row in st.equity_history()]
+    assert deposits == [Decimal("1000"), Decimal("700")]  # 只修正記帳前損益之後的紀錄
+    assert sum(f.deposit_change for f in st.list_cash_flows()) == Decimal("700")
+
+    st.import_history(events[:0], prestart("250"))  # 改金額：先撤銷舊的再套用新的
+    assert [row[1] for row in st.equity_history()] == [Decimal("1000"), Decimal("750")]
+    assert st.list_history_events() == []
+    st.import_history(events, None)  # 不再需要調整時移除
+    assert [row[1] for row in st.equity_history()] == [Decimal("1000"), Decimal("1000")]
+    assert [f.flow_id for f in st.list_cash_flows()] == ["o1"]
+
+    with pytest.raises(ValueError):
+        st.import_history(events, CashFlow("other", CashFlowKind.PRESTART_GAIN, Decimal("1"), start))

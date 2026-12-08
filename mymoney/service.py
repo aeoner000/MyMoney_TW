@@ -21,13 +21,27 @@ from mymoney.brokers import (
 )
 from mymoney.config import Settings
 from mymoney.fees import DEFAULT_FEES, FeeSchedule
-from mymoney.ledger import LedgerError, MonthlyRebate, build_snapshot, holdings_by_symbol, monthly_rebates
+from mymoney.ledger import (
+    DailyRow,
+    LedgerError,
+    MonthlyRebate,
+    YearGain,
+    build_snapshot,
+    history_points,
+    holdings_by_symbol,
+    merge_history,
+    monthly_rebates,
+    prestart_gain_amount,
+    yearly_gains,
+)
 from mymoney.models import (
     AUTO_REBATE_PREFIX,
     OPENING_ID_PREFIX,
+    PRESTART_GAIN_ID,
     BrokerPosition,
     CashFlow,
     CashFlowKind,
+    HistoryEvent,
     PortfolioSnapshot,
     Quote,
     Side,
@@ -88,6 +102,24 @@ class FinalizedRange:
     start: date
     end: date
     trades: int  # 寫入的成交筆數
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryImportPlan:
+    """匯入記帳前歷年明細的預覽：寫入前先給使用者確認。"""
+
+    events: list[HistoryEvent]
+    net_deposit: Decimal  # 歷年本金淨投入（投入 − 提出）
+    income: Decimal  # 歷年已實現損益與其他收支合計
+    start: datetime | None  # 開始記帳的時間（期初本金的時間）
+    opening_deposit: Decimal  # 開始記帳那一刻記的投入成本（期初餘額 + 期初持股成本）
+    prestart_gain: Decimal  # 記帳前累計損益 = opening_deposit − net_deposit
+    late_events: int  # 日期在開始記帳當天或之後、不會用到的明細筆數
+
+    @property
+    def cost_value(self) -> Decimal:
+        """記帳前最後一天的成本口徑總價值。"""
+        return self.net_deposit + self.income
 
 
 MARKET_OPEN = time(9, 0)
@@ -424,6 +456,48 @@ class Tracker:
                 existing.add((trade.broker, trade.trade_id))
                 added.append(trade)
         return added
+
+    # ---- 記帳前歷年明細 ----
+    def plan_history_import(self, events: Sequence[HistoryEvent]) -> HistoryImportPlan:
+        flows = self.storage.list_cash_flows()
+        start_amount = prestart_gain_amount(flows, Decimal(0))
+        start = start_amount[0] if start_amount else None
+        used = [e for e in events if start is None or e.day < start.date()]
+        net = sum((e.deposit_change for e in used), Decimal(0))
+        income = sum((e.equity_change - e.deposit_change for e in used), Decimal(0))
+        opening = start_amount[1] if start_amount else Decimal(0)
+        return HistoryImportPlan(
+            events=used,
+            net_deposit=net,
+            income=income,
+            start=start,
+            opening_deposit=opening,
+            prestart_gain=opening - net if start else Decimal(0),
+            late_events=len(events) - len(used),
+        )
+
+    def apply_history_import(self, plan: HistoryImportPlan) -> None:
+        """寫入歷年明細與記帳前累計損益：投入成本變成歷年實際投入的本金，剩餘資金與總價值不變。"""
+        prestart = None
+        if plan.start is not None and plan.prestart_gain != 0:
+            prestart = CashFlow(
+                PRESTART_GAIN_ID,
+                CashFlowKind.PRESTART_GAIN,
+                plan.prestart_gain,
+                plan.start,
+                f"記帳前累計損益（期初 {plan.opening_deposit:,.0f} − 歷年投入本金 {plan.net_deposit:,.0f}）",
+            )
+        self.storage.import_history(plan.events, prestart)
+
+    def full_daily(self) -> list[DailyRow]:
+        """完整走勢：記帳前（成本口徑，來自歷年明細）接上記帳後每天最後一筆紀錄。"""
+        flows = self.storage.list_cash_flows()
+        start = min((f.occurred_at for f in flows), default=None)
+        history = history_points(self.storage.list_history_events())
+        return merge_history(history, self.storage.daily_equity(), start.date() if start else None)
+
+    def yearly_gains(self, snapshot: PortfolioSnapshot) -> list[YearGain]:
+        return yearly_gains(self.full_daily(), snapshot.as_of.date(), snapshot.total_equity, snapshot.net_deposit)
 
     def close(self) -> None:
         for src in self.sources:
