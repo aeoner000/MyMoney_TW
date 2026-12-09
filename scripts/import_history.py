@@ -1,4 +1,4 @@
-"""匯入記帳前的歷年明細（CSV），讓「投入成本」變成歷年實際投入的本金，走勢圖與各年度損益從第一天開始算。
+"""匯入記帳前的歷年明細（CSV），讓「本金」變成歷年實際投入的本金，走勢圖與各年度損益從第一天開始算。
 
 不連券商、不下單。先預覽，確認無誤再加 --apply 寫入；寫入前自動備份資料庫到同一個資料夾。
 
@@ -57,10 +57,10 @@ def main() -> int:
     print(f"歷年本金淨投入：{plan.net_deposit:,.0f}")
     print(f"記帳前最後一天的成本口徑總價值：{plan.cost_value:,.0f}")
     if plan.start is None:
-        print("帳本還沒有期初本金，只匯入明細（走勢圖會顯示，投入成本不調整）。")
+        print("帳本還沒有期初本金，只匯入明細（走勢圖會顯示，本金不調整）。")
     else:
-        print(f"開始記帳：{plan.start:%Y-%m-%d %H:%M}，當時記的投入成本 {plan.opening_deposit:,.0f}")
-        print(f"記帳前累計損益：{plan.prestart_gain:,.0f}（從投入成本移到總報酬，剩餘資金不變）")
+        print(f"開始記帳：{plan.start:%Y-%m-%d %H:%M}，當時記的本金 {plan.opening_deposit:,.0f}")
+        print(f"記帳前累計損益：{plan.prestart_gain:,.0f}（從本金移到總報酬，剩餘資金不變）")
 
     if not args.apply:
         print("\n這是預覽，資料庫沒有改變；確認無誤後加 --apply 寫入。")

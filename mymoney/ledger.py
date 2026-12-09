@@ -216,7 +216,7 @@ def change_since_previous_day(
 ) -> tuple[Decimal, Decimal | None] | None:
     """今日損益：以今天之前最後一個有紀錄日（每日最後一筆）為基準；沒有更早的紀錄時回傳 None。
 
-    daily：storage.daily_equity() 的（日期, 投入成本, 剩餘資金, 持股市值, 總價值），今天以後的紀錄不使用。
+    daily：storage.daily_equity() 的（日期, 本金, 剩餘資金, 持股市值, 總價值），今天以後的紀錄不使用。
     """
     base: tuple[Decimal, Decimal] | None = None
     for day, dep, _cash, _mv, eq in sorted(daily, key=lambda row: row[0]):
@@ -234,7 +234,7 @@ def rebate_for_month(rebates: Iterable[MonthlyRebate], as_of: datetime) -> Decim
 
 
 # ---- 歷年走勢與各年度損益 ----
-DailyRow = tuple[date, Decimal, Decimal | None, Decimal | None, Decimal]  # 日期, 投入成本, 剩餘資金, 持股市值, 總價值
+DailyRow = tuple[date, Decimal, Decimal | None, Decimal | None, Decimal]  # 日期, 本金, 剩餘資金, 持股市值, 總價值
 
 
 def history_points(events: Iterable[HistoryEvent]) -> list[tuple[date, Decimal, Decimal]]:
@@ -266,17 +266,17 @@ def merge_history(
     return early + rows
 
 
-Point = tuple[date, Decimal, Decimal]  # 日期, 投入成本, 總價值
+Point = tuple[date, Decimal, Decimal]  # 日期, 本金, 總價值
 
 
 def weighted_gain(start: Point, points: Iterable[Point], end: Point) -> tuple[Decimal, Decimal | None]:
     """期間損益與報酬率（修正 Dietz 法：以期間平均投入的資金為分母）。
 
-    損益 =（期末總價值 − 期初總價值）−（期末投入成本 − 期初投入成本）
+    損益 =（期末總價值 − 期初總價值）−（期末本金 − 期初本金）
     平均資金 = 期初總價值 + Σ 每筆本金進出 × 該筆之後剩下的天數 ÷ 期間天數
     例：年初 100 萬，7/1 再投入 100 萬 → 上半年以 100 萬、下半年以 200 萬計，平均約 150 萬。
     期初總價值為 0（第一次入金的那一期）時，期間從第一筆入金那天算起，等於以入金當下的本金計。
-    本金進出的日期取自走勢中投入成本有變動的那一天（points 是期間內的點，期初點本身不要再放進來）；
+    本金進出的日期取自走勢中本金有變動的那一天（points 是期間內的點，期初點本身不要再放進來）；
     平均資金不大於 0 時不算報酬率。
     """
     s_day, s_dep, s_eq = start
@@ -308,24 +308,71 @@ class YearGain:
     net_flow: Decimal  # 當年本金淨投入（投入 − 提出）
 
 
+@dataclass(frozen=True, slots=True)
+class MonthGain:
+    year: int
+    month: int
+    gain: Decimal  # 月底（本月用現在）總價值 − 月初總價值 − 當月本金淨投入
+    pct: Decimal | None  # 修正 Dietz 報酬率（以當月平均投入資金為分母）
+    start_equity: Decimal
+    end_equity: Decimal
+    net_flow: Decimal  # 當月本金淨投入（投入 − 提出）
+
+
+def _points_until(rows: Iterable[DailyRow], today: date, equity: Decimal, deposit: Decimal) -> list[Point]:
+    """今天以前的每日點（依日期排序），最後接上今天現在的值；今天以後的紀錄不使用。"""
+    points = [(d, dep, eq) for d, dep, _c, _m, eq in sorted(rows, key=lambda r: r[0]) if d < today]
+    points.append((today, deposit, equity))
+    return points
+
+
+def _gain_between(
+    points: list[Point], first: date, last: date
+) -> tuple[Decimal, Decimal | None, Decimal, Decimal, Decimal]:
+    """first～last（含）這段的（損益, 報酬率, 期初總價值, 期末總價值, 本金淨投入）。
+
+    期初＝first 之前最後一個點（之前沒有點就從 0 開始），期末＝期間內最後一個點（沒有就沿用期初）。
+    相鄰期間首尾相接，所以各段損益加總等於整段損益。
+    """
+    before = [p for p in points if p[0] < first]
+    inside = [p for p in points if first <= p[0] <= last]
+    s_dep, s_eq = (before[-1][1], before[-1][2]) if before else (Decimal(0), Decimal(0))
+    end = inside[-1] if inside else (last, s_dep, s_eq)
+    gain, pct = weighted_gain((first, s_dep, s_eq), inside, (last, end[1], end[2]))
+    return gain, pct, s_eq, end[2], end[1] - s_dep
+
+
 def yearly_gains(rows: Iterable[DailyRow], today: date, equity: Decimal, deposit: Decimal) -> list[YearGain]:
     """各年度損益（新到舊）。rows 是 merge_history 的結果；今天以後的紀錄不使用，今天以現在的值計。
 
     年初＝前一年最後一個點（第一年從 0 開始），年底＝當年最後一個點（今年用現在）。
-    各年度損益加總等於總報酬（總價值 − 投入成本），因為起點是 0。
+    各年度損益加總等於總報酬（總價值 − 本金），因為起點是 0。
     """
-    points = [(d, dep, eq) for d, dep, _c, _m, eq in sorted(rows, key=lambda r: r[0]) if d < today]
-    points.append((today, deposit, equity))
+    points = _points_until(rows, today, equity, deposit)
     out: list[YearGain] = []
     for year in range(points[0][0].year, today.year + 1):
-        before = [p for p in points if p[0].year < year]
-        inside = [p for p in points if p[0].year == year]
-        s_dep, s_eq = (before[-1][1], before[-1][2]) if before else (Decimal(0), Decimal(0))
-        start = (date(year, 1, 1), s_dep, s_eq)
-        last = inside[-1] if inside else (date(year, 12, 31), s_dep, s_eq)
         end_day = today if year == today.year else date(year, 12, 31)
-        gain, pct = weighted_gain(start, inside, (end_day, last[1], last[2]))
-        out.append(YearGain(year, gain, pct, s_eq, last[2], last[1] - s_dep))
+        out.append(YearGain(year, *_gain_between(points, date(year, 1, 1), end_day)))
+    return out[::-1]
+
+
+def monthly_gains(
+    rows: Iterable[DailyRow], year: int, today: date, equity: Decimal, deposit: Decimal
+) -> list[MonthGain]:
+    """year 年各月損益（新到舊），算法與 yearly_gains 相同，所以當年各月加總等於該年度損益。
+
+    只列第一個點所在月份之後、今天所在月份（含）之前的月份；year 不在這範圍時回傳空清單。
+    """
+    points = _points_until(rows, today, equity, deposit)
+    first = points[0][0]
+    out: list[MonthGain] = []
+    for month in range(1, 13):
+        start = date(year, month, 1)
+        if (year, month) < (first.year, first.month) or start > today:
+            continue
+        next_start = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+        end_day = min(today, next_start - timedelta(days=1))
+        out.append(MonthGain(year, month, *_gain_between(points, start, end_day)))
     return out[::-1]
 
 

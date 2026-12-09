@@ -24,7 +24,7 @@ class CashFlowKind(StrEnum):
     DIVIDEND = "DIVIDEND"  # 現金股利：增加現金，但不算投入本金
     FEE_REBATE = "FEE_REBATE"  # 手續費退佣（月退制券商每月退回的折扣差額）：增加現金，不算投入本金
     # 記帳前累計損益：期初餘額與期初持股裡屬於過去賺（正）或賠（負）的部分。
-    # 不動到現金，只把它從投入成本移到總報酬；金額可為負數。
+    # 不動到現金，只把它從本金移到總報酬；金額可為負數。
     PRESTART_GAIN = "PRESTART_GAIN"
 
 
@@ -99,7 +99,7 @@ class CashFlow:
 
     @property
     def deposit_change(self) -> Decimal:
-        """對「投入本金」的影響；股利、退佣是投資收益，不算投入；記帳前累計損益從投入成本扣出。"""
+        """對「投入本金」的影響；股利、退佣是投資收益，不算投入；記帳前累計損益從本金扣出。"""
         match self.kind:
             case CashFlowKind.DEPOSIT:
                 return self.amount
@@ -189,7 +189,7 @@ class PortfolioSnapshot:
     dividend_income: Decimal = Decimal(0)
     fee_rebates: Decimal = Decimal(0)  # 已退回（已加進剩餘資金）的手續費折讓
     rebate_receivable: Decimal = Decimal(0)  # 還沒到退回日的手續費折讓：不算剩餘資金，但算本金價值
-    prestart_gain: Decimal = Decimal(0)  # 記帳前累計損益（已從投入成本扣出，算進總報酬）
+    prestart_gain: Decimal = Decimal(0)  # 記帳前累計損益（已從本金扣出，算進總報酬）
 
     @property
     def market_value(self) -> Decimal:
@@ -198,6 +198,11 @@ class PortfolioSnapshot:
             (p.market_value if p.market_value is not None else p.cost_basis for p in self.positions),
             Decimal(0),
         )
+
+    @property
+    def stock_cost(self) -> Decimal:
+        """目前持股的投入成本（各檔平均成本 × 股數，含買進手續費）；和本金不同，賣掉的股票不算。"""
+        return sum((p.cost_basis for p in self.positions), Decimal(0))
 
     @property
     def unrealized_pnl(self) -> Decimal:

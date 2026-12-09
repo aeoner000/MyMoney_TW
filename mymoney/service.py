@@ -25,6 +25,7 @@ from mymoney.ledger import (
     MARKET_CLOSE,
     DailyRow,
     LedgerError,
+    MonthGain,
     MonthlyRebate,
     YearGain,
     build_snapshot,
@@ -33,6 +34,7 @@ from mymoney.ledger import (
     history_points,
     holdings_by_symbol,
     merge_history,
+    monthly_gains,
     monthly_rebates,
     prestart_gain_amount,
     rebate_receivable_at,
@@ -118,7 +120,7 @@ class HistoryImportPlan:
     net_deposit: Decimal  # 歷年本金淨投入（投入 − 提出）
     income: Decimal  # 歷年已實現損益與其他收支合計
     start: datetime | None  # 開始記帳的時間（期初本金的時間）
-    opening_deposit: Decimal  # 開始記帳那一刻記的投入成本（期初餘額 + 期初持股成本）
+    opening_deposit: Decimal  # 開始記帳那一刻記的本金（期初餘額 + 期初持股成本）
     prestart_gain: Decimal  # 記帳前累計損益 = opening_deposit − net_deposit
     late_events: int  # 日期在開始記帳當天或之後、不會用到的明細筆數
 
@@ -556,7 +558,7 @@ class Tracker:
         )
 
     def apply_history_import(self, plan: HistoryImportPlan) -> None:
-        """寫入歷年明細與記帳前累計損益：投入成本變成歷年實際投入的本金，剩餘資金與總價值不變。"""
+        """寫入歷年明細與記帳前累計損益：本金變成歷年實際投入的本金，剩餘資金與總價值不變。"""
         prestart = None
         if plan.start is not None and plan.prestart_gain != 0:
             prestart = CashFlow(
@@ -577,6 +579,11 @@ class Tracker:
 
     def yearly_gains(self, snapshot: PortfolioSnapshot) -> list[YearGain]:
         return yearly_gains(self.full_daily(), snapshot.as_of.date(), snapshot.total_equity, snapshot.net_deposit)
+
+    def monthly_gains(self, snapshot: PortfolioSnapshot, year: int) -> list[MonthGain]:
+        return monthly_gains(
+            self.full_daily(), year, snapshot.as_of.date(), snapshot.total_equity, snapshot.net_deposit
+        )
 
     def close(self) -> None:
         for src in self.sources:

@@ -44,6 +44,7 @@ def test_dashboard_renders_and_accepts_deposit(env):
         "剩餘資金",
         "持股市值",
         "投入成本",
+        "本金",
         "各年合計",
     ):
         assert label in html
@@ -59,14 +60,29 @@ def test_dashboard_renders_and_accepts_deposit(env):
     assert _metric_value(at, "cash") - before == 3_000_000
     assert _metric_value(at, "total_equity") - equity_before == 3_000_000
     assert _metric_value(at, "net_deposit") >= 3_000_000
+    assert _metric_value(at, "stock_cost") >= 0  # 持股的投入成本，和本金分開顯示
 
 
 def test_chart_ranges_feed_tabs_and_dialogs(env):
     at = AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
 
-    for rng in ("3M", "今年", "全部", "1M"):
+    for rng in ("3M", "今年", "全部", "自訂", "1M"):
         at.segmented_control(key="chart_range").set_value(rng).run()
+        assert not at.exception
+
+    # 自訂區間：出現日期選擇，選定後照常畫圖
+    from datetime import date, timedelta
+
+    at.segmented_control(key="chart_range").set_value("自訂").run()
+    picker = next(d for d in at.date_input if d.key == "chart_custom")
+    picker.set_value((date.today() - timedelta(days=7), date.today())).run()
+    assert not at.exception
+    assert "期間損益" in _html(at)
+
+    # 手機底部分頁：每個分頁都能切換（實際只顯示哪張卡片由 CSS 控制，桌面看不到這列）
+    for tab in ("走勢", "持股", "損益", "紀錄", "總覽"):
+        at.segmented_control(key="m_tab").set_value(tab).run()
         assert not at.exception
 
     # 近期成交：全部成交彈窗與篩選元件
@@ -125,6 +141,13 @@ def test_lifetime_history_yearly_pnl_and_full_chart(env, tmp_path):
     at.segmented_control(key="chart_range").set_value("全部").run()
     assert not at.exception
     assert "記帳前以成本計" in _html(at)
+    # 各月份：選 2024 年，各月加總＝該年度損益
+    at.segmented_control(key="pnl_tab").set_value("各月份").run()
+    assert not at.exception
+    at.selectbox(key="pnl_year").set_value(2024).run()
+    assert not at.exception
+    months = [_metric_value(at, f"pnl_2024_{m:02d}") for m in range(1, 13)]
+    assert sum(months) == 12_000 == _metric_value(at, "pnl_month_total")
     at.segmented_control(key="pnl_tab").set_value("報酬拆解").run()
     assert not at.exception
     assert "記帳前" in _html(at)

@@ -361,7 +361,7 @@ class Storage:
     def import_history(self, events: Iterable[HistoryEvent], prestart: CashFlow | None) -> None:
         """在同一個交易內：換掉全部歷年明細、寫入（或移除）記帳前累計損益。
 
-        已存的走勢紀錄裡，記帳前累計損益之後的投入成本一起修正（先撤銷舊金額再套用新金額），
+        已存的走勢紀錄裡，記帳前累計損益之後的本金一起修正（先撤銷舊金額再套用新金額），
         今日損益與走勢才不會出現假的跳動。重複匯入同一份明細結果相同。
         """
         if prestart is not None and (
@@ -430,7 +430,7 @@ class Storage:
             )
 
     def daily_equity(self, year: int | None = None) -> list[tuple[date, Decimal, Decimal, Decimal, Decimal]]:
-        """每天一筆：取當天最後一次記錄。回傳（日期, 投入成本, 剩餘資金, 持股市值, 總價值），依日期排序。"""
+        """每天一筆：取當天最後一次記錄。回傳（日期, 本金, 剩餘資金, 持股市值, 總價值），依日期排序。"""
         since = datetime(year, 1, 1) if year is not None else None
         last: dict[date, tuple[date, Decimal, Decimal, Decimal, Decimal]] = {}
         for t, deposit, cash, mv, equity in self.equity_history(since):

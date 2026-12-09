@@ -13,6 +13,7 @@ from mymoney.ledger import (
     history_points,
     holdings_by_symbol,
     merge_history,
+    monthly_gains,
     period_gain,
     prestart_gain_amount,
     rebate_for_month,
@@ -260,6 +261,38 @@ def test_yearly_gains_sum_to_total_return_and_exclude_deposits():
     # 2025：年初 104,980，2/1 提出 30,000（之後還剩 333 天 ÷ 全年 364 天）
     assert by[2025].pct == D("-6800") / (D("104980") + D("-30000") * (D(333) / D(364))) * 100
     assert by[2025].net_flow == D("-30000")
+
+
+def test_monthly_gains_sum_to_yearly_gain_and_skip_months_without_data():
+    rows = merge_history(history_points(HIST), [], start=None)
+    today = date(2026, 3, 10)
+    equity, deposit = D("90000"), D("80000")
+    by_year = {y.year: y.gain for y in yearly_gains(rows, today, equity, deposit)}
+    for year in (2024, 2025, 2026):
+        months = monthly_gains(rows, year, today, equity, deposit)
+        assert sum(m.gain for m in months) == by_year[year]  # 各月加總＝該年度損益
+    m2024 = monthly_gains(rows, 2024, today, equity, deposit)
+    assert [m.month for m in m2024] == list(range(12, 2, -1))  # 第一個點在 3 月，1、2 月不列
+    m2026 = monthly_gains(rows, 2026, today, equity, deposit)
+    assert [m.month for m in m2026] == [3, 2, 1]  # 今天在 3 月，之後的月份不列
+    assert monthly_gains(rows, 2023, today, equity, deposit) == []
+    assert monthly_gains(rows, 2027, today, equity, deposit) == []
+    # 2025/2 提出 30,000 不算虧損：當月損益只看總價值扣掉本金進出
+    feb = next(m for m in monthly_gains(rows, 2025, today, equity, deposit) if m.month == 2)
+    assert feb.net_flow == D("-30000")
+    assert feb.gain == feb.end_equity - feb.start_equity - feb.net_flow
+
+
+def test_monthly_gains_uses_month_end_point_and_today_value():
+    rows = [
+        (date(2026, 1, 30), D("100"), None, None, D("100")),
+        (date(2026, 2, 27), D("150"), None, None, D("170")),  # 2 月入金 50、賺 20
+    ]
+    feb, jan = monthly_gains(rows, 2026, date(2026, 3, 1), D("170"), D("150"))[1:]
+    assert (jan.month, jan.gain, jan.start_equity) == (1, D("0"), D("0"))
+    assert (feb.month, feb.gain, feb.net_flow) == (2, D("20"), D("50"))
+    (mar,) = monthly_gains(rows, 2026, date(2026, 3, 1), D("165"), D("150"))[:1]
+    assert (mar.month, mar.gain) == (3, D("-5"))  # 本月以現在的值計
 
 
 def test_yearly_gains_ignores_rows_from_today_and_later():

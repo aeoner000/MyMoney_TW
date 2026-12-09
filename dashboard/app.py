@@ -16,7 +16,7 @@ import pandas as pd
 import streamlit as st
 
 from mymoney.config import ConfigError, Settings, load_settings
-from mymoney.ledger import YearGain, change_since_previous_day, rebate_for_month, weighted_gain
+from mymoney.ledger import MonthGain, YearGain, change_since_previous_day, rebate_for_month, weighted_gain
 from mymoney.manual import make_cash_flow
 from mymoney.models import (
     AUTO_REBATE_PREFIX,
@@ -49,9 +49,19 @@ KIND_TAGS = {
     CashFlowKind.FEE_REBATE: "退佣",
     CashFlowKind.PRESTART_GAIN: "結轉",
 }
-CHART_RANGES = ("1M", "3M", "今年", "全部")
+CUSTOM_RANGE = "自訂"
+CHART_RANGES = ("1M", "3M", "今年", "全部", CUSTOM_RANGE)
 FEED_TABS = ("近期成交", "本金與股利")
-PNL_TABS = ("各年度", "報酬拆解")
+PNL_TABS = ("各年度", "各月份", "報酬拆解")
+# 手機一頁式：底部分頁一次只顯示一張卡片；總覽另外展開主數字的剩餘資金、本金、持股市值
+MOBILE_TABS = ("總覽", "走勢", "持股", "損益", "紀錄")
+MOBILE_CARDS = {
+    "總覽": "card_accounts",
+    "走勢": "card_chart",
+    "持股": "card_holdings",
+    "損益": "card_pnl",
+    "紀錄": "card_feed",
+}
 FEED_LIMIT = 12
 
 # 色票：深色交易終端；紅漲綠跌只用在損益與買賣
@@ -60,7 +70,7 @@ TEXT = "#e6edf3"
 ACCENT = "#f5b544"
 LINE = "#4ea1ff"
 UP, DOWN = "#ff6b6b", "#2fbf71"
-SERIES = {"總價值": LINE, "投入成本": ACCENT}
+SERIES = {"總價值": LINE, "本金": ACCENT}
 
 st.markdown(
     """
@@ -110,11 +120,13 @@ st.markdown(
       .st-key-pnl_rows { flex: 1 1 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
       /* 視窗太矮或太窄（手機）：整頁捲動，卡片用固定高度 */
       .st-key-card_chart, .st-key-card_holdings, .st-key-card_pnl, .st-key-card_feed { flex: none !important; }
-      .st-key-card_chart { height: 330px !important; } .st-key-card_holdings { height: 280px !important; }
+      /* 走勢圖用固定繪圖高度，卡片跟著內容長高，X 軸文字才不會掉到卡片外 */
+      .st-key-card_chart { height: auto !important; } .st-key-card_holdings { height: 280px !important; }
       .st-key-card_pnl { height: 300px !important; } .st-key-card_feed { height: 260px !important; }
-      /* 一頁式：主區塊填滿視窗高度，卡片依比例分配，整頁不捲動 */
-      @media (min-height: 561px) and (min-width: 641px) {
-        .block-container { height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; }
+      /* 一頁式：主區塊填滿視窗高度，卡片依比例分配，整頁不捲動（桌面；手機也用，但一次只顯示一張卡片） */
+      @media (min-height: 561px) and (min-width: 641px), (max-width: 640px) {
+        .block-container { height: 100vh; height: 100dvh; box-sizing: border-box;
+                           display: flex; flex-direction: column; }
         .block-container > [data-testid="stVerticalBlock"],
         [data-testid="stLayoutWrapper"]:has(.st-key-mm_body), [data-testid="stVerticalBlock"]:has(.st-key-mm_body),
         .st-key-mm_body, .st-key-mm_body > [data-testid="stLayoutWrapper"] { flex: 1 1 0; min-height: 0; }
@@ -130,6 +142,64 @@ st.markdown(
         .st-key-card_chart, .st-key-card_holdings, .st-key-card_pnl, .st-key-card_feed {
           flex: 1 1 0 !important; min-height: 0; height: auto !important;
         }
+        /* 走勢圖只拿卡片剩下的高度（手機標題列折成兩行時，圖不會被撐出卡片） */
+        .st-key-card_chart [data-testid="stElementContainer"]:has([data-testid="stVegaLiteChart"]) {
+          flex: 1 1 0; min-height: 0;
+        }
+      }
+      /* 手機分頁列只在手機顯示 */
+      @media (min-width: 641px) { .st-key-m_tab { display: none !important; } }
+      /* 手機（寬度 640 以下）：一頁不捲動；頂列按鈕並排、主數字兩欄，卡片用底部分頁切換（顯示哪張見 mobile_tab_css） */
+      @media (max-width: 640px) {
+        .block-container { padding: 0.5rem 0.6rem 0.5rem !important; }
+        /* 主區塊左右兩欄不堆疊：一次只會顯示其中一欄（另一欄由 mobile_tab_css 藏起來） */
+        .st-key-mm_body > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] {
+          flex-wrap: nowrap !important;
+        }
+        .st-key-mm_body > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"]
+          > [data-testid="stColumn"] {
+          min-width: 0 !important; width: auto !important; flex: 1 1 0 !important;
+        }
+        .st-key-card_accounts { flex: none; }
+        .st-key-mm_top [data-testid="stHorizontalBlock"],
+        .st-key-card_pnl [data-testid="stHorizontalBlock"],
+        .st-key-card_feed [data-testid="stHorizontalBlock"],
+        .st-key-card_accounts [data-testid="stHorizontalBlock"] {
+          flex-wrap: nowrap !important; gap: 0.4rem !important;
+        }
+        /* 列距要多 1rem：抵掉 Streamlit 文字區塊的 -1rem 下邊距，品牌列才不會壓到按鈕 */
+        .st-key-mm_top [data-testid="stHorizontalBlock"] {
+          flex-wrap: wrap !important; gap: 1.6rem 0.4rem !important;
+        }
+        .st-key-mm_top [data-testid="stColumn"], .st-key-card_pnl [data-testid="stColumn"],
+        .st-key-card_feed [data-testid="stColumn"], .st-key-card_accounts [data-testid="stColumn"] {
+          min-width: 0 !important; width: auto !important;
+        }
+        .st-key-mm_top [data-testid="stColumn"] { flex: 1 1 auto !important; }  /* 按鈕依字寬分配，字不換行 */
+        .st-key-mm_top button p { white-space: nowrap; }
+        .st-key-mm_top [data-testid="stColumn"]:first-child { flex: 1 1 100% !important; }
+        /* 損益標題只佔字寬，分頁才放得下 */
+        .st-key-card_pnl [data-testid="stColumn"]:first-child { flex: 0 0 auto !important; }
+        .st-key-card_pnl [data-testid="stColumn"]:last-child { flex: 1 1 0 !important; }
+        .mm-chip, .mm-st-extra { display: none !important; }
+        .stButton button, [data-testid="stPopover"] button { padding: 0.2rem 0.35rem; font-size: 0.78rem; }
+
+        .mm-kpi { grid-template-columns: repeat(2, minmax(0, 1fr));
+                  grid-template-areas: "total total" "today ret" "cash dep" "mv mv"; }
+        .mm-kpi > div { padding: 0.5rem 0.8rem; border-left: none !important; border-top: 1px solid #1f2833; }
+        .mm-kpi > .mm-k-total { border-top: none; }
+        .mm-kpi > .mm-k-ret, .mm-kpi > .mm-k-dep { border-left: 1px solid #1f2833 !important; }
+        .mm-k-total { grid-area: total; } .mm-k-today { grid-area: today; } .mm-k-ret { grid-area: ret; }
+        .mm-k-cash { grid-area: cash; } .mm-k-dep { grid-area: dep; } .mm-k-mv { grid-area: mv; }
+        .mm-big { font-size: 1.6rem; } .mm-mid { font-size: 1.1rem; margin-top: 0.1rem; }
+        .mm-lbl, .mm-sub { font-size: 0.72rem; }
+
+        .st-key-card_holdings { overflow-x: auto; }
+        .st-key-card_holdings .mm-t th:nth-child(2), .st-key-card_holdings .mm-t td:nth-child(2),
+        .st-key-card_holdings .mm-t th:nth-child(3), .st-key-card_holdings .mm-t td:nth-child(3),
+        .st-key-card_holdings .mm-t th:nth-child(8), .st-key-card_holdings .mm-t td:nth-child(8) { display: none; }
+        .mm-t th, .mm-t td { padding: 6px 4px; font-size: 0.76rem; }
+        .st-key-m_tab button p { white-space: nowrap; }
       }
       .mm-card { background: #11161d; border: 1px solid #1f2833; border-radius: 12px; padding: 0.75rem 1rem; }
       .mm-h { font-size: 0.9rem; font-weight: 600; margin: 0; }
@@ -251,7 +321,7 @@ def flow_type_label(f: CashFlow) -> str:
 
 
 def flow_amount(f: CashFlow) -> Decimal:
-    """期初持股成本不動到現金，顯示它對投入成本的影響。"""
+    """期初持股成本不動到現金，顯示它對本金的影響。"""
     return f.cash_change if f.cash_change else f.deposit_change
 
 
@@ -355,7 +425,7 @@ def trades_dialog() -> None:
     if deletable:
         with st.expander("刪除手動或期初持股紀錄"):
             pick = st.selectbox("選擇", deletable, format_func=trade_label, key="del_trade")
-            st.caption("期初持股會連同投入成本一起刪；某券商期初持股全刪後，下次同步會自動重新匯入。")
+            st.caption("期初持股會連同本金一起刪；某券商期初持股全刪後，下次同步會自動重新匯入。")
             if st.button("刪除", key="del_trade_btn"):
                 if pick.is_opening:
                     storage.delete_opening(pick.broker, pick.trade_id)
@@ -520,7 +590,7 @@ def collect_alerts(r: RefreshResult) -> list[tuple[str, str]]:
 # ---------------- 畫面區塊 ----------------
 def top_bar(r_holder: dict) -> bool:
     """畫頂列，回傳是否按了「立即更新」。狀態文字在同步後才填入。"""
-    c_brand, c_alert, c_priv, c_sync, c_add = st.columns(
+    c_brand, c_alert, c_priv, c_sync, c_add = st.container(key="mm_top").columns(
         [6.2, 1.15, 0.8, 1.0, 1.35], vertical_alignment="center", gap="small"
     )
     r_holder["status"] = c_brand.empty()
@@ -541,7 +611,8 @@ def top_bar(r_holder: dict) -> bool:
 def render_status(slot, r: RefreshResult) -> None:
     synced = f"{r.last_sync_at:%m/%d %H:%M}" if r.last_sync_at else "尚未查詢"
     brokers = "".join(
-        f"<span><span class='mm-down'>●</span> {escape(broker_label(b))}</span>" for b in settings.brokers
+        f"<span class='mm-st-extra'><span class='mm-down'>●</span> {escape(broker_label(b))}</span>"
+        for b in settings.brokers
     )
     quote = QUOTE_LABELS.get(settings.quote_source, settings.quote_source)
     slot.markdown(
@@ -550,8 +621,9 @@ def render_status(slot, r: RefreshResult) -> None:
         "<path d='M4 16l5.5-5.5 4 4L20 7M16 7h4v4' stroke='#0b0f14' stroke-width='2.6' stroke-linecap='round' "
         "stroke-linejoin='round'/></svg></div>"
         "<span class='mm-brand'>我的錢</span><span class='mm-chip'>唯讀 · 不下單</span>"
-        f"<span class='mm-status mm-n'>{brokers}<span>同步 {synced}</span><span>{escape(quote)}</span>"
-        f"<span>每 {settings.sync_seconds // 60} 分鐘自動更新</span></span></div>",
+        f"<span class='mm-status mm-n'>{brokers}<span>同步 {synced}</span>"
+        f"<span class='mm-st-extra'>{escape(quote)}</span>"
+        f"<span class='mm-st-extra'>每 {settings.sync_seconds // 60} 分鐘自動更新</span></span></div>",
         unsafe_allow_html=True,
     )
 
@@ -581,23 +653,28 @@ def kpi_row(s: PortfolioSnapshot, r: RefreshResult) -> None:
     deposit_sub = "歷年投入 − 提出" if s.prestart_gain else "投入 − 提出 ＋ 期初持股"
     html(
         "<div class='mm-kpi mm-n'>"
-        "<div><div class='mm-lbl'>總價值（含待退折讓）</div>"
+        "<div class='mm-k-total'><div class='mm-lbl'>總價值（含待退折讓）</div>"
         "<div style='display:flex;align-items:baseline;gap:1rem;flex-wrap:wrap'>"
         f"<span class='mm-big' data-metric='total_equity'>{money(eq)}</span>"
         f"<span class='mm-sub' style='line-height:1.3'>不含本月折讓<br><span style='color:#c3ccd7;font-size:0.9rem' "
         f"data-metric='equity_ex_month_rebate'>{money(eq - month_rebate)}</span></span></div>"
         "</div>"
-        f"<div><div class='mm-lbl'>今日損益</div>"
+        f"<div class='mm-k-today'><div class='mm-lbl'>今日損益</div>"
         f"<div class='mm-mid {today_tone}' data-metric='today_change'>{today_val}"
         f"</div><div class='mm-sub {today_tone}'>{today_sub}</div></div>"
-        f"<div><div class='mm-lbl'>總損益</div>"
+        f"<div class='mm-k-ret'><div class='mm-lbl'>總損益</div>"
         f"<div class='mm-mid {ret_tone}' data-metric='total_return'>{money(s.total_return, sign=True)}"
-        f"</div><div class='mm-sub {ret_tone}'>{pct_text(s.total_return_pct)}（對投入成本）</div></div>"
-        f"<div><div class='mm-lbl'>剩餘資金</div><div class='mm-mid' data-metric='cash'>{money(s.cash)}</div>"
+        f"</div><div class='mm-sub {ret_tone}'>{pct_text(s.total_return_pct)}（對本金）</div></div>"
+        f"<div class='mm-k-cash'><div class='mm-lbl'>剩餘資金</div>"
+        f"<div class='mm-mid' data-metric='cash'>{money(s.cash)}</div>"
         f"<div class='mm-sub'>已扣待退折讓 · {share(s.cash)}</div></div>"
-        f"<div><div class='mm-lbl'>持股市值</div><div class='mm-mid' data-metric='market_value'>{money(s.market_value)}"
-        f"</div><div class='mm-sub'>{share(s.market_value)} · {len(s.positions)} 檔</div></div>"
-        f"<div><div class='mm-lbl'>投入成本</div><div class='mm-mid' data-metric='net_deposit'>{money(s.net_deposit)}"
+        f"<div class='mm-k-mv'><div class='mm-lbl'>持股市值</div>"
+        f"<div class='mm-mid' data-metric='market_value'>{money(s.market_value)}"
+        f"</div><div class='mm-sub' title='持股市值占總價值 {share(s.market_value)}'>投入成本 "
+        f"<span style='color:#c3ccd7' data-metric='stock_cost'>{money(s.stock_cost)}</span>"
+        f" · {len(s.positions)} 檔</div></div>"
+        f"<div class='mm-k-dep'><div class='mm-lbl'>本金</div>"
+        f"<div class='mm-mid' data-metric='net_deposit'>{money(s.net_deposit)}"
         f"</div><div class='mm-sub'>{deposit_sub}</div></div>"
         "</div>"
     )
@@ -634,14 +711,14 @@ def equity_chart(df: pd.DataFrame) -> alt.LayerChart:
     area = alt.Chart(df).mark_area(color=LINE, opacity=0.12).encode(x="日期:T", y=alt.Y("總價值:Q", scale=scale))
     line = base.mark_line(strokeCap="round", strokeJoin="round").encode(
         strokeWidth=alt.condition(alt.datum["項目"] == "總價值", alt.value(2.2), alt.value(1.6)),
-        strokeDash=alt.condition(alt.datum["項目"] == "投入成本", alt.value([6, 4]), alt.value([1, 0])),
+        strokeDash=alt.condition(alt.datum["項目"] == "本金", alt.value([6, 4]), alt.value([1, 0])),
     )
     dots = base.mark_point(size=55, filled=True, opacity=1).encode(
         opacity=alt.value(1) if len(df) < 2 else alt.condition(hover, alt.value(1), alt.value(0))
     )
     tips: list[alt.Tooltip] = [alt.Tooltip("日期:T", format="%Y/%m/%d")]
     if not privacy_on():
-        tips += [alt.Tooltip(f"{k}:Q", format=",.0f") for k in ("總價值", "投入成本", "剩餘資金", "持股市值")]
+        tips += [alt.Tooltip(f"{k}:Q", format=",.0f") for k in ("總價值", "本金", "剩餘資金", "持股市值")]
     rule = (
         alt.Chart(df)
         .mark_rule(color="#475569", strokeWidth=1)
@@ -653,7 +730,11 @@ def equity_chart(df: pd.DataFrame) -> alt.LayerChart:
 
 def chart_card(today: datetime) -> None:
     with st.container(border=True, key="card_chart"):
-        h_left, h_right = st.columns([3, 2], vertical_alignment="center")
+        custom = st.session_state.get("chart_range") == CUSTOM_RANGE
+        if custom:  # 自訂區間：標題列多一格放日期選擇
+            h_left, h_date, h_right = st.columns([2.3, 1.4, 2], vertical_alignment="center")
+        else:
+            h_left, h_right = st.columns([3, 2], vertical_alignment="center")
         rng = h_right.segmented_control(
             "期間", CHART_RANGES, default="1M", required=True, key="chart_range", label_visibility="collapsed"
         )
@@ -663,10 +744,25 @@ def chart_card(today: datetime) -> None:
         elif rng in ("1M", "3M"):
             since = today.date() - timedelta(days=30 if rng == "1M" else 91)
             rows = [row for row in rows if row[0] >= since]
+        elif rng == CUSTOM_RANGE and custom:
+            first = rows[0][0] if rows else today.date()
+            picked = h_date.date_input(
+                "自訂區間",
+                value=(max(first, today.date() - timedelta(days=182)), today.date()),
+                min_value=first,
+                max_value=today.date(),
+                format="YYYY/MM/DD",
+                key="chart_custom",
+                label_visibility="collapsed",
+            )
+            # 只選了開始日（還在挑結束日）時，先畫到今天
+            start = picked[0] if picked else first
+            end = picked[1] if len(picked) > 1 else today.date()
+            rows = [row for row in rows if start <= row[0] <= end]
         legend = (
             f"<span class='mm-legend'><span style='display:inline-block;width:14px;border-top:2px solid {LINE};"
             f"vertical-align:middle'></span> 總價值　<span style='display:inline-block;width:14px;"
-            f"border-top:2px dashed {ACCENT};vertical-align:middle'></span> 投入成本</span>"
+            f"border-top:2px dashed {ACCENT};vertical-align:middle'></span> 本金</span>"
         )
         pill = ""
         if rows and rows[0][2] is None:
@@ -681,7 +777,7 @@ def chart_card(today: datetime) -> None:
             return
         df = pd.DataFrame(
             [(d, float(a), _num(c), _num(m), float(e)) for d, a, c, m, e in rows],
-            columns=["日期", "投入成本", "剩餘資金", "持股市值", "總價值"],
+            columns=["日期", "本金", "剩餘資金", "持股市值", "總價值"],
         )
         df["日期"] = pd.to_datetime(df["日期"])
         st.altair_chart(equity_chart(df), width="stretch", height="stretch")  # 高度隨卡片（視窗）伸縮
@@ -693,9 +789,9 @@ def _num(v: Decimal | None) -> float | None:
 
 def holdings_card(s: PortfolioSnapshot) -> None:
     with st.container(border=True, key="card_holdings"):
-        cost = sum((p.cost_basis for p in s.positions), Decimal(0))
         html(
-            f"<span class='mm-h'>持股</span><span class='mm-legend mm-n'>{len(s.positions)} 檔 · 成本 {money(cost)}"
+            f"<span class='mm-h'>持股</span><span class='mm-legend mm-n'>{len(s.positions)} 檔 · "
+            f"投入成本 {money(s.stock_cost)}"
             f" · 未實現 <span class='{tone(s.unrealized_pnl)}'>{money(s.unrealized_pnl, sign=True)}</span></span>"
         )
         if not s.positions:
@@ -743,27 +839,47 @@ def yearly_html(
     s: PortfolioSnapshot, years: list[YearGain], today: tuple[Decimal, Decimal | None] | None
 ) -> tuple[str, str]:
     """回傳（可捲動的年度列, 固定在底部的合計與說明）；年度再多也只在卡片內捲動。"""
-    peak = max([abs(y.gain) for y in years] + [abs(today[0]) if today else Decimal(0)], default=Decimal(0))
-    peak = peak or Decimal(1)
+    items = [("今日", today[0], today[1], "pnl_today")] if today else []
+    items += [(str(y.year), y.gain, y.pct, f"pnl_{y.year}") for y in years]
+    return _gain_rows(items), f"{_total_line(s, '各年合計＝總損益')}{_prestart_note(s)}"
 
-    def row(label: str, v: Decimal, pct: Decimal | None, metric: str) -> str:
-        return (
+
+def monthly_html(s: PortfolioSnapshot, year: YearGain, months: list[MonthGain]) -> tuple[str, str]:
+    """選定年份的各月損益（新到舊）；底部是該年合計，等於「各年度」那一年的損益。"""
+    rows = _gain_rows([(f"{m.month}月", m.gain, m.pct, f"pnl_{m.year}_{m.month:02d}") for m in months])
+    total = (
+        "<div class='mm-n' style='display:flex;justify-content:space-between;border-top:1px solid #1f2833;"
+        f"margin-top:8px;padding-top:6px;font-size:0.82rem'><span>{year.year} 年合計</span>"
+        f"<b class='{tone(year.gain)}' data-metric='pnl_month_total'>{money(year.gain, sign=True)}"
+        f" <span style='font-size:0.72rem;font-weight:400'>{pct_text(year.pct)}</span></b></div>"
+    )
+    return rows, f"{total}{_prestart_note(s)}"
+
+
+def _gain_rows(items: list[tuple[str, Decimal, Decimal | None, str]]) -> str:
+    """（標題, 損益, 報酬率, data-metric 名稱）畫成長條列；長條長度以最大的絕對值為滿格。"""
+    peak = max((abs(v) for _, v, _, _ in items), default=Decimal(0)) or Decimal(1)
+    return (
+        "<div class='mm-yr'>"
+        + "".join(
             f"<span class='mm-muted'>{label}</span>"
             f"<div class='mm-bar'><div style='width:{float(abs(v) / peak * 100):.1f}%;"
             f"background:{UP if v > 0 else DOWN}'></div></div>"
             f"<span class='mm-n {tone(v)}' style='text-align:right' data-metric='{metric}'>{money(v, sign=True)}</span>"
             f"<span class='mm-n {tone(pct)}' style='text-align:right;font-size:0.72rem'>{pct_text(pct)}</span>"
+            for label, v, pct, metric in items
         )
+        + "</div>"
+    )
 
-    rows = row("今日", today[0], today[1], "pnl_today") if today else ""
-    rows += "".join(row(str(y.year), y.gain, y.pct, f"pnl_{y.year}") for y in years)
-    note = ""
-    if s.prestart_gain:
-        note = (
-            "<div class='mm-muted' style='margin-top:4px;font-size:0.68rem'>"
-            "開始記帳前以成本計（已實現＋股利＋折讓等），之後含未實現</div>"
-        )
-    return f"<div class='mm-yr'>{rows}</div>", f"{_total_line(s, '各年合計＝總損益')}{note}"
+
+def _prestart_note(s: PortfolioSnapshot) -> str:
+    if not s.prestart_gain:
+        return ""
+    return (
+        "<div class='mm-muted' style='margin-top:4px;font-size:0.68rem'>"
+        "開始記帳前以成本計（已實現＋股利＋折讓等），之後含未實現</div>"
+    )
 
 
 def breakdown_html(s: PortfolioSnapshot, r: RefreshResult) -> tuple[str, str]:
@@ -799,6 +915,18 @@ def pnl_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
         if tab == PNL_TABS[0]:
             today = change_since_previous_day(storage.daily_equity(), r.as_of.date(), s.total_equity, s.net_deposit)
             body, foot = yearly_html(s, tracker.yearly_gains(s), today)
+        elif tab == PNL_TABS[1]:
+            years = {y.year: y for y in tracker.yearly_gains(s)}  # 新到舊，預設今年
+            # 年份放在分頁下方自己一列：標題列太窄，放同一列會擠到分頁按鈕
+            pick = st.selectbox(
+                "年份",
+                list(years),
+                format_func=lambda y: f"{y} 年",
+                key="pnl_year",
+                label_visibility="collapsed",
+                width=120,
+            )
+            body, foot = monthly_html(s, years[pick], tracker.monthly_gains(s, pick))
         else:
             body, foot = breakdown_html(s, r)
         with st.container(key="pnl_rows"):
@@ -887,6 +1015,21 @@ def accounts_card(r: RefreshResult) -> None:
 
 
 # ---------------- 主畫面 ----------------
+def mobile_tab_css(tab: str) -> str:
+    """手機（寬度 640 以下）只顯示目前分頁的卡片，另一欄整欄藏起來；桌面不受影響。"""
+    show = MOBILE_CARDS.get(tab, MOBILE_CARDS[MOBILE_TABS[0]])
+    hide = [c for c in MOBILE_CARDS.values() if c != show]
+    rules = [f'[data-testid="stLayoutWrapper"]:has(> .st-key-{c})' for c in hide]
+    # 左欄放走勢、持股，右欄放損益、紀錄、帳戶：整欄都沒有要顯示的卡片就藏起來
+    other = "card_pnl" if show in ("card_chart", "card_holdings") else "card_chart"
+    rules.append(f'.st-key-mm_body [data-testid="stColumn"]:has(.st-key-{other})')
+    kpi = ""
+    if tab != MOBILE_TABS[0]:  # 不是總覽：主數字只留總價值、今日損益、總損益
+        rules.append(".mm-k-cash, .mm-k-dep, .mm-k-mv")
+        kpi = '.mm-kpi { grid-template-areas: "total total" "today ret"; }'
+    return f"<style>@media (max-width: 640px) {{ {', '.join(rules)} {{ display: none !important; }} {kpi} }}</style>"
+
+
 @st.fragment(run_every=settings.sync_seconds)
 def live_panel() -> None:
     slots: dict = {}
@@ -899,6 +1042,7 @@ def live_panel() -> None:
     s = r.snapshot
     if s is None:
         return
+    st.html(mobile_tab_css(st.session_state.get("m_tab", MOBILE_TABS[0])))  # 只有 style，不佔版面
     kpi_row(s, r)
     with st.container(key="mm_body"):  # 一頁式：這一區填滿視窗剩下的高度（見 CSS）
         left, right = st.columns([2.55, 1], gap="small")
@@ -909,6 +1053,15 @@ def live_panel() -> None:
             pnl_card(s, r)
             feed_card(s, r)
             accounts_card(r)
+    st.segmented_control(  # 手機底部分頁（桌面用 CSS 藏起來）
+        "手機分頁",
+        MOBILE_TABS,
+        default=MOBILE_TABS[0],
+        required=True,
+        key="m_tab",
+        label_visibility="collapsed",
+        width="stretch",
+    )
 
 
 live_panel()
