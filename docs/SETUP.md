@@ -265,7 +265,7 @@ uv run python scripts/sync_once.py
 
 ### 7.2 設定 Windows 工作排程（建議）
 
-在專案資料夾執行一次（不需系統管理員）：
+在專案資料夾執行一次（不需系統管理員）。建立後，同步時間可以直接在儀表板「帳戶與對帳」卡片的「**排程**」按鈕修改（星期、時間可多個、啟用或停用，並顯示上次與下次執行時間）；之後重跑 `schedule.ps1` 會保留已設定的時間與啟用狀態：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\schedule.ps1           # 建立或更新

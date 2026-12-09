@@ -153,6 +153,48 @@ def test_lifetime_history_yearly_pnl_and_full_chart(env, tmp_path):
     assert "記帳前" in _html(at)
 
 
+def test_schedule_dialog_reads_and_saves_with_fake_scheduler(env, monkeypatch):
+    """排程設定視窗：用假的排程器，不碰這台電腦真正的工作排程。"""
+    from datetime import datetime, time
+
+    from mymoney import scheduler
+
+    saved: list = []
+    current = scheduler.ScheduleStatus(
+        config=scheduler.make_config(True, [time(14)], range(5)),
+        last_run=datetime(2026, 12, 9, 14),
+        last_result=0,
+        next_run=datetime(2026, 12, 10, 14),
+        other_triggers=0,
+    )
+
+    def fake_apply(self, config):
+        saved.append(config)
+        return scheduler.ScheduleStatus(config, current.last_run, 0, current.next_run, 0)
+
+    monkeypatch.setattr(scheduler.WindowsTaskScheduler, "status", lambda self: current)
+    monkeypatch.setattr(scheduler.WindowsTaskScheduler, "apply", fake_apply)
+
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    at.button(key="open_schedule").click().run()
+    assert not at.exception
+    assert "平日 14:00" in _html(at)
+    next(t for t in at.text_input if t.label.startswith("時間")).set_value("09:30, 14:00")
+    next(b for b in at.button if b.label == "儲存").click()
+    at.run()
+    assert not at.exception
+    assert saved and saved[-1].times == (time(9, 30), time(14)) and saved[-1].weekdays == (0, 1, 2, 3, 4)
+    assert any("已更新" in s.value for s in at.success)
+
+    # 時間格式錯誤：顯示錯誤、不呼叫 apply
+    count = len(saved)
+    next(t for t in at.text_input if t.label.startswith("時間")).set_value("25:00")
+    next(b for b in at.button if b.label == "儲存").click()
+    at.run()
+    assert len(saved) == count
+    assert any("時間格式不對" in e.value for e in at.error)
+
+
 def test_privacy_mode_hides_amounts(env):
     at = AppTest.from_file(APP, default_timeout=30).run()
     at.button(key="toggle_privacy").click().run()

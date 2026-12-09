@@ -9,18 +9,18 @@
 3. [docs/DESIGN.md](docs/DESIGN.md)：分層架構、核心規則、本金與手續費計算、SQLite 資料表（v6）、成交序號與「待實測確認」清單。
 4. [docs/SETUP.md](docs/SETUP.md)：環境安裝、`.env` 設定、台新／凱基憑證與連線設定、每日使用與排程。
 
-## 二、目前進度與狀態（2026-12-08）
+## 二、目前進度與狀態（2026-12-09）
 - **核心定位**：只讀不下單的台股帳務與本金即時儀表板（Streamlit + SQLite）。金額一律使用 `Decimal`，快照不使用未來資料，券商只呼叫登入、查成交、查庫存、查對帳單、取報價與登出。
-- **測試與品質檢查**：`pytest -q` 125 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
+- **測試與品質檢查**：`pytest -q` 141 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
 - **已完成項目**：
   - **帳本與手續費計算（Implemented）**：平均成本法、已實現／未實現損益、現金股利、`as_of` 時間截斷；支援日扣／月退手續費折讓、最低手續費（整股 20 元／零股 1 元）、ETF／債券 ETF／手動當沖稅率；支援開始記帳前已付但隔月才退的 `prestart_fees` 計算。
   - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v6`（`trades`、`cash_flows`、`equity_history`（含來源 `live`／`close_est`）、`sync_state`、`prestart_fees`、`history_events`、`app_state`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
   - **報價來源（Verified，2026-12-07）**：證交所公開即時報價（`mis.twse.com.tw`，上市／上櫃／ETF 實測可取價，更新間隔下限 5 秒）。
   - **台新 `taishin_sdk 1.0.2`（Implemented）**：2026-12-07 正式環境登入、查今日成交、查庫存、對帳單回補（近 60 天 70 筆成交，序號不重複）及期初持股自動匯入（於資料庫複本實測，對帳差異歸零）。
   - **凱基 `kgisuperpy 2.1.4`（Implemented）**：2026-12-07 正式環境登入（CA 憑證驗證通過）、`set_Account` 選取證券帳號、查今日成交、查庫存（目前無持股）、對帳單回補（近 60 天 44 筆成交）；期初持股匯入尚未實作。
-  - **Streamlit 儀表板與 CLI（Implemented）**：一頁式深色畫面（視窗高 560 以上不捲動，各區塊依視窗高度伸縮、內容多時在區塊內捲動）：主數字列（總價值、今日損益、總損益、剩餘資金、持股市值與持股投入成本、本金）、總價值走勢（1M／3M／今年／全部／自訂）、持股、損益卡（各年度／各月份／報酬拆解）、近期成交與本金、帳戶與對帳；提供 `scripts/check_connection.py`（預設遮蔽個資）、`scripts/sync_once.py`（適合排程）與 `scripts/import_history.py`（記帳前歷年明細）。
+  - **Streamlit 儀表板與 CLI（Implemented）**：一頁式深色畫面（視窗高 560 以上不捲動，各區塊依視窗高度伸縮、內容多時在區塊內捲動）：主數字列（總價值、今日損益、總損益、剩餘資金、持股市值與持股投入成本、本金）、總價值走勢（1M／3M／今年／全部／自訂）、持股、損益卡（各年度／各月份／報酬拆解）、近期成交與本金、帳戶與對帳（「排程」按鈕可改每日同步的星期與時間）；寬度 640 以下改成手機一頁式（上方固定總價值、今日損益、總損益，底部分頁切換總覽／走勢／持股／損益／紀錄）；提供 `scripts/check_connection.py`（預設遮蔽個資）、`scripts/sync_once.py`（適合排程）與 `scripts/import_history.py`（記帳前歷年明細）。
   - **收盤補值（Implemented，2026-12-08）**：沒開程式、或只在盤中開過的交易日，同步時用證交所／櫃買中心「個股日成交資訊」的收盤價補一筆 13:30 的估計值（`quotes/history.py`，實測上市、上櫃皆可取價）；處理進度記在 `app_state`。實際資料庫目前沒有缺口。
-  - **Windows 工作排程（2026-12-08 已在這台電腦建立）**：`scripts/schedule.ps1` 建立 `MyMoney_TW Sync`（平日 14:00 跑 `sync_once.py`，錯過就開機後補跑，摘要在 `log/sync_once.log`）與 `MyMoney_TW Dashboard`（登入時背景啟動儀表板，固定 8501 埠）；透過 `scripts/run_hidden.vbs` 不跳出視窗。已手動觸發兩者成功；`-StopDashboard` 可關掉背景儀表板。
+  - **Windows 工作排程（2026-12-08 已在這台電腦建立）**：`scripts/schedule.ps1` 建立 `MyMoney_TW Sync`（平日 14:00 跑 `sync_once.py`，錯過就開機後補跑，摘要在 `log/sync_once.log`）與 `MyMoney_TW Dashboard`（登入時背景啟動儀表板，固定 8501 埠）；透過 `scripts/run_hidden.vbs` 不跳出視窗。已手動觸發兩者成功；`-StopDashboard` 可關掉背景儀表板。2026-12-09 起同步時間可在儀表板「排程」修改（`mymoney/scheduler.py`，只改觸發時間與啟用狀態），重跑 `schedule.ps1` 會保留已設定的時間；這台電腦正式的同步工作目前仍是平日 14:00。
   - **記帳前歷年明細（Implemented，2026-12-08 已匯入實際資料庫）**：由 2021～2026 銀行交割戶明細與券商已實現損益整理成 `data/history_events.csv`（788 筆，不進 Git），歷年本金 990,758（依使用者提供的銀行實核清單）、記帳前累計損益 237,365；匯入前的資料庫備份在 `data/mymoney-before-history-*.db`；升級到 v6 前的備份在 `data/mymoney-before-v6-*.db`。記帳前走勢以成本計。
 
 ## 三、這台電腦的環境與注意事項
@@ -32,10 +32,13 @@
   - Windows 上直接讀取系統憑證區安裝的凱基 CA 憑證（本機憑證有效期限至 **2027-01-01**）與 64 位元 ATL 憑證元件，不需在 `.env` 填 `.pfx`。
   - 若正式環境登入在 `[Login2][CheckCAInfo]` 發生 `access violation`，通常是 `careg.bat` 註冊了舊版（2.5.12）元件所致；以系統管理員身分執行 `regsvr32 "C:\Program Files\Common Files\KGICGCAPIATL2x64.dll"` 即可修復（見 [docs/SETUP.md](docs/SETUP.md) 第 5.2 節）。
   - 測試主機 `itradetest.kgi.com.tw` 夜間常不開放（錯誤碼 `12029`），檢查連線可直接測正式環境（程式只查詢不下單）。
+- **改了程式要重啟背景儀表板**：儀表板用 `st.cache_resource` 快取 `Tracker`，只重新整理網頁會沿用舊程式；在工作排程器對 `MyMoney_TW Dashboard` 先結束、關掉佔用 8501 的 python，再按「執行」。
+- **畫面驗證方式**：用 `uv run --no-project --with playwright python -I 腳本` 搭配 `channel="msedge"`（用本機 Edge，不另外下載瀏覽器），另開一份模擬資料的儀表板（`MYMONEY_BROKERS=mock`、`MYMONEY_QUOTES=mock`、暫存資料庫、8502 埠）截圖；Edge 命令列 `--screenshot` 在窄寬度時視窗最小寬度不對，不準。
+- **手機連線**：這台電腦已安裝 Tailscale；防火牆允許規則是否已加、實體手機連線都還沒確認（步驟見 [安裝與使用 7.3](docs/SETUP.md#73-用手機看tailscale)）。
 - **本機不進 Git 的項目**：`.env`、`secrets/`、`vendor/`、`data/`、`*.db`、`log/`、`*.log`、`*.log.*`、`errMsg.ini`、`.vscode/`。
 
 ## 四、Git 狀態
-- **倉庫與分支**：GitHub 私人倉庫 `MyMoney_TW`（帳號 `aeoner000`）；`feat/broker-sync-and-backfill` 已合併進 `main` 並設定追蹤 `origin/main`。
+- **倉庫與分支**：GitHub 私人倉庫 `MyMoney_TW`（帳號 `aeoner000`）；`feat/broker-sync-and-backfill` 已合併進 `main`。2026-12-09 的工作（各月份損益、自訂區間、本金與持股投入成本分開、手機一頁式排版、排程設定）在分支 `feat/monthly-pnl-mobile-layout`，已推到 GitHub，**尚未合併進 `main`**。
 - **提交紅線**：絕不提交 `.env`、`secrets/`、`vendor/`、`data/`、`log/`、`*.log*`、`errMsg.ini` 或 `.vscode/`，也不在文件與輸出中寫入身分證字號、密碼、券商帳號或個人信箱。
 
 ## 五、待實測確認與限制
@@ -49,5 +52,7 @@
 ## 六、建議的下一步
 1. 在下一筆真實交易日成交發生時，透過對帳提示與 `scripts/check_connection.py` 核對 [docs/DESIGN.md「待實測確認」](docs/DESIGN.md#待實測確認) 的剩餘欄位，並觀察真實跨日對帳單定稿是否正常。
 2. 平日 14:00 排程跑過後看 `log/sync_once.log`，並在儀表板開著時按「立即更新」確認沒有被踢線（待實測第 11 項）；留意凱基 CA 憑證於 **2027-01-01** 到期前完成展延。
-3. 手機一頁式排版（底部分頁）已完成（2026-12-09 用 Edge 在 360×640、390×664 逐一切換分頁截圖確認）；Tailscale 與防火牆規則要使用者自己安裝設定（[安裝與使用 7.3](docs/SETUP.md#73-用手機看tailscale)），尚未在手機實測。
-4. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳；記帳前走勢若要改用市值，需要當時持股與歷史收盤價。2026/12/03～12/06 沒有銀行明細，若期間有出入金要補進歷年明細 CSV 再匯入一次。
+3. 把 `feat/monthly-pnl-mobile-layout` 合併進 `main`（使用者確認畫面沒問題後）。
+4. 手機一頁式排版（底部分頁）已完成（2026-12-09 用 Edge 在 360×640、390×664 逐一切換分頁截圖確認）；Tailscale 與防火牆規則要使用者自己安裝設定（[安裝與使用 7.3](docs/SETUP.md#73-用手機看tailscale)），尚未在實體手機實測，iPhone Safari 網址列伸縮時的高度也待確認。
+5. 排程設定只用暫時的測試工作實測過修改、停用與重建保留；使用者第一次在畫面上改正式工作後，確認下次執行時間與 `log/sync_once.log` 正常。儀表板自動更新間隔（`MYMONEY_SYNC_SECONDS`）目前只能改 `.env`。
+6. 後續可依序擴充：配股輸入介面、凱基庫存期初匯入（待有持股或確認欄位後）、成交主動回報、交割戶餘額核對、券商已實現損益對帳；記帳前走勢若要改用市值，需要當時持股與歷史收盤價。2026/12/03～12/06 沒有銀行明細，若期間有出入金要補進歷年明細 CSV 再匯入一次。

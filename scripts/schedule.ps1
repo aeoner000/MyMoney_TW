@@ -4,6 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\schedule.ps1 -StopDashboard   # 只關掉背景的儀表板
 # 建立兩個工作（都在登入時以你的身分執行，不跳出黑色視窗）：
 #   MyMoney_TW Sync       平日 14:00 跑 scripts\sync_once.py（只讀，不下單）；錯過時間（沒開機）就在開機後補跑
+#                         時間可在儀表板「帳戶與對帳 → 排程」修改；重跑本檔會保留已設定的時間與啟用狀態
 #   MyMoney_TW Dashboard  登入 Windows 時在背景啟動儀表板，瀏覽器開 http://localhost:8501
 param([switch]$Remove, [switch]$StopDashboard)
 $ErrorActionPreference = 'Stop'
@@ -42,12 +43,21 @@ $user = "$env:USERDOMAIN\$env:USERNAME"
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 
 $syncAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$vbs`" sync" -WorkingDirectory $root
-$syncTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At '14:00'
+# 已經有同步工作時保留原本的時間與啟用狀態（在儀表板「排程」改過的設定不會被蓋回 14:00）
+$oldSync = Get-ScheduledTask -TaskName $syncName -ErrorAction SilentlyContinue
+if ($oldSync -and $oldSync.Triggers) {
+    $syncTrigger = $oldSync.Triggers
+    $syncWhen = '保留原本的時間'
+} else {
+    $syncTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At '14:00'
+    $syncWhen = '平日 14:00'
+}
 $syncSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $syncName -Action $syncAction -Trigger $syncTrigger -Settings $syncSettings `
-    -Principal $principal -Description 'MyMoney_TW: weekday 14:00 read-only sync (scripts\sync_once.py)' -Force | Out-Null
-"已建立：$syncName（平日 14:00；錯過時開機後補跑；摘要記在 log\sync_once.log）"
+    -Principal $principal -Description 'MyMoney_TW: scheduled read-only sync (scripts\sync_once.py)' -Force | Out-Null
+if ($oldSync -and $oldSync.State -eq 'Disabled') { Disable-ScheduledTask -TaskName $syncName | Out-Null; $syncWhen += '，維持停用' }
+"已建立：$syncName（$syncWhen；錯過時開機後補跑；摘要記在 log\sync_once.log；時間可在儀表板「排程」修改）"
 
 $dashAction = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$vbs`" dashboard" -WorkingDirectory $root
 $dashTrigger = New-ScheduledTaskTrigger -AtLogOn -User $user

@@ -2,7 +2,7 @@
 
 啟動：uv run streamlit run dashboard/app.py
 計算規則都在 mymoney/，這裡只負責顯示與輸入。漲跌依台股習慣：紅漲綠跌。
-不常用的功能（全部成交、本金異動、帳戶對帳、記本金）放在彈出視窗。
+不常用的功能（全部成交、本金異動、帳戶對帳、記本金、排程設定）放在彈出視窗。
 """
 
 from __future__ import annotations
@@ -27,6 +27,15 @@ from mymoney.models import (
     PortfolioSnapshot,
     Side,
     Trade,
+)
+from mymoney.scheduler import (
+    WEEKDAY_LABELS,
+    SchedulerError,
+    WindowsTaskScheduler,
+    describe,
+    make_config,
+    parse_times,
+    result_text,
 )
 from mymoney.service import RefreshResult, Tracker
 from mymoney.storage import Storage
@@ -491,6 +500,53 @@ def flows_dialog(r: RefreshResult) -> None:
             if st.button("刪除", key="del_flow_btn"):
                 storage.delete_cash_flow(pick.flow_id)
                 st.rerun()
+
+
+@st.dialog("排程設定")
+def schedule_dialog() -> None:
+    st.caption(
+        "每日自動同步：時間到就在背景查一次成交、庫存與報價，並記下總價值（只讀、不下單）；那時沒開機，開機後補跑一次。"
+    )
+    sched = WindowsTaskScheduler()
+    try:
+        status = sched.status()
+    except SchedulerError as e:
+        st.warning(str(e))
+        return
+    cfg = status.config
+    last = f"{status.last_run:%m/%d %H:%M}・{result_text(status.last_result)}" if status.last_run else "尚未執行過"
+    nxt = f"{status.next_run:%m/%d %H:%M}" if status.next_run and cfg.enabled else "—"
+    state = "" if cfg.enabled else "（已停用）"
+    current = describe(cfg) if cfg.times else "沒有設定時間"
+    st.markdown(f"目前：**{current}**{state}  \n上次執行 {last}・下次 {nxt}")
+    if status.other_triggers:
+        st.caption(f"這個工作另有 {status.other_triggers} 個不是「每週」的觸發條件，儲存後會換成下面的設定。")
+    with st.form("schedule_form", border=False):
+        enabled = st.toggle("啟用每日自動同步", value=cfg.enabled)
+        days = st.pills(
+            "星期",
+            list(range(7)),
+            selection_mode="multi",
+            default=list(cfg.weekdays) or [0, 1, 2, 3, 4],
+            format_func=lambda d: WEEKDAY_LABELS[d],
+        )
+        times_text = st.text_input(
+            "時間（24 小時制，多個用逗號分隔）",
+            value=", ".join(f"{x:%H:%M}" for x in cfg.times) or "14:00",
+            placeholder="例：09:30, 14:00",
+        )
+        st.caption("建議至少留一個 13:30 收盤後的時間，走勢圖才會記到當天收盤的總價值。")
+        if st.form_submit_button("儲存", type="primary", width="stretch"):
+            try:
+                saved = sched.apply(make_config(enabled, parse_times(times_text), days or []))
+                nxt = f"{saved.next_run:%m/%d %H:%M}" if saved.next_run and saved.config.enabled else "—"
+                off = "" if saved.config.enabled else "（已停用）"
+                st.success(f"已更新：{describe(saved.config)}{off}・下次 {nxt}")
+            except (ValueError, SchedulerError) as e:
+                st.error(str(e))
+    st.caption(
+        f"儀表板開著時，另外每 {settings.sync_seconds // 60} 分鐘自動更新一次（在 .env 的 MYMONEY_SYNC_SECONDS 修改）。"
+    )
 
 
 @st.dialog("帳戶與對帳", width="large")
@@ -987,8 +1043,10 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
 
 def accounts_card(r: RefreshResult) -> None:
     with st.container(border=True, key="card_accounts"):
-        h_title, h_btn = st.columns([3.2, 1], vertical_alignment="center")
+        h_title, h_sched, h_btn = st.columns([2.4, 1, 1], vertical_alignment="center")
         h_title.markdown("<span class='mm-h'>帳戶與對帳</span>", unsafe_allow_html=True)
+        if h_sched.button("排程", key="open_schedule", width="stretch", help="設定每天自動同步的時間"):
+            schedule_dialog()
         if h_btn.button("明細", key="open_accounts", width="stretch"):
             accounts_dialog(r)
         diff_by_broker: dict[str, int] = {}

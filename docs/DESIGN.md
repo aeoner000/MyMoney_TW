@@ -35,6 +35,7 @@
 | `brokers/*` | 把券商資料轉成 `Trade`；可選擇提供庫存、對帳單 | 下單（禁止） |
 | `quotes/*` | 把即時報價轉成 `Quote`；`history.py` 取歷史收盤價（補收盤總價值用） | — |
 | `manual.py` | 手動輸入與記帳前歷年明細 CSV 的檢查 | — |
+| `scheduler.py` | 讀取、修改 Windows 工作排程器裡每日同步工作的時間與啟用狀態（給畫面的「排程」視窗用） | 建立、刪除工作（交給 `scripts/schedule.ps1`）；非 Windows 系統 |
 | `dashboard/app.py` | 顯示與輸入 | 計算規則（一律呼叫上面的模組） |
 
 ## 2. 核心規則
