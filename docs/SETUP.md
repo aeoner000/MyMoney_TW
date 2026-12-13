@@ -40,6 +40,7 @@ uv run streamlit run dashboard/app.py
 | `MYMONEY_SNAPSHOT_SECONDS` | `60` | 本金走勢最短記錄間隔（秒，最少 5） |
 | `MYMONEY_TRADE_POLL_SECONDS` | `15` | 向券商查成交的最短間隔（秒，最少 3） |
 | `MYMONEY_SYNC_SECONDS` | `3600` | 自動向券商、報價查詢的間隔（秒，最少 60）；畫面頂列另有「立即更新」按鈕 |
+| `MYMONEY_CREDENTIAL` | 空 | Windows 認證管理員「一般認證」的名稱；填了就由那一筆提供台新與凱基共用的身分證字號與密碼（見第 5 節），兩家的身分證字號與密碼欄位不再使用 |
 | `TAISHIN_PERSONAL_ID`／`TAISHIN_PASSWORD` | 空 | 台新登入用身分證字號與密碼 |
 | `TAISHIN_CERT_PATH`／`TAISHIN_CERT_PASSWORD` | 空 | 憑證 e 管家匯出的 `.pfx` 完整路徑與憑證密碼 |
 | `TAISHIN_ACCOUNT` | 空 | 有多個證券帳號時指定；只有一個可留空 |
@@ -121,6 +122,14 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
 
 > `.env` 已預先建立好：`MYMONEY_BROKERS=taishin,kgi`、`MYMONEY_QUOTES=twse`，只差帳密欄位。
 > 帳密請自己用記事本填，不要貼到聊天或任何網站上。
+
+**兩家帳密相同時，可以只存一份在 Windows 認證管理員**，不寫進 `.env`：
+1. 開始功能表搜尋「認證管理員」→「Windows 認證」→「新增一般認證」。
+2. 網際網路或網路位址填一個名稱（例如 `Securities`）、使用者名稱填身分證字號、密碼填登入密碼。
+3. `.env` 填 `MYMONEY_CREDENTIAL=Securities`，並把兩家的身分證字號與密碼欄位清空，重新啟動儀表板。
+
+台新的憑證路徑與憑證密碼、凱基的 `KGI_SIMULATION` 仍在 `.env` 設定。任一家改了密碼、兩家不再相同時，
+把 `MYMONEY_CREDENTIAL` 留空，改回各自填寫。用同一個 Windows 帳號執行的程式都讀得到這筆認證。
 
 ### 5.1 台新（新一代 API：taishin_sdk）
 

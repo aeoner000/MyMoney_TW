@@ -1,6 +1,6 @@
 # 交接文件
 
-> 更新日期：2026-12-09｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
+> 更新日期：2026-12-13｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
 > 這不是規格。系統規格、計算規則與券商欄位對照以 [README](README.md)、[設計說明](docs/DESIGN.md)、[安裝與使用](docs/SETUP.md) 為準。
 
 ## 一、接手先讀什麼
@@ -11,7 +11,7 @@
 
 ## 二、目前進度與狀態（2026-12-09）
 - **核心定位**：只讀不下單的台股帳務與本金即時儀表板（Streamlit + SQLite）。金額一律使用 `Decimal`，快照不使用未來資料，券商只呼叫登入、查成交、查庫存、查對帳單、取報價與登出。
-- **測試與品質檢查**：`pytest -q` 141 項測試全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
+- **測試與品質檢查**：`pytest -q` 145 項測試（2026-12-13）全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
 - **已完成項目**：
   - **帳本與手續費計算（Implemented）**：平均成本法、已實現／未實現損益、現金股利、`as_of` 時間截斷；支援日扣／月退手續費折讓、最低手續費（整股 20 元／零股 1 元）、ETF／債券 ETF／手動當沖稅率；支援開始記帳前已付但隔月才退的 `prestart_fees` 計算。
   - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v6`（`trades`、`cash_flows`、`equity_history`（含來源 `live`／`close_est`）、`sync_state`、`prestart_fees`、`history_events`、`app_state`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
@@ -25,6 +25,7 @@
 
 ## 三、這台電腦的環境與注意事項
 - **系統與套件**：Windows 10+、Python 3.12+、uv 管理 `.venv` 與 `uv.lock`；正式 SQLite 資料在 `data/mymoney.db`（不進 Git）。
+- **券商帳密（2026-12-13）**：台新與凱基帳密相同，共用 Windows 認證管理員的一般認證 `Securities`，由 `.env` 的 `MYMONEY_CREDENTIAL` 指定（[安裝與使用第 5 節](docs/SETUP.md#5-建立券商連線)）；改用後兩家都已於 2026-12-13 登入正式環境並查詢成功。
 - **台新 `taishin_sdk 1.0.2`**：
   - 無模擬環境，登入即正式帳號。
   - 安裝檔（wheel）放在 `vendor/`、憑證 `.pfx` 放在 `secrets/`，兩者皆不進 Git；換電腦時須先放回 `vendor/` 再執行 `uv sync`。

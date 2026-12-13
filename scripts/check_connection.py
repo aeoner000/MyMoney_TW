@@ -141,7 +141,10 @@ def check_taishin(settings) -> None:
     s = settings.taishin
     print("\n========== 台新 taishin_sdk ==========")
     if not (s.personal_id and s.password and s.cert_path):
-        print("  .env 缺 TAISHIN_PERSONAL_ID／TAISHIN_PASSWORD／TAISHIN_CERT_PATH，略過")
+        print(
+            "  .env 缺 TAISHIN_PERSONAL_ID／TAISHIN_PASSWORD／TAISHIN_CERT_PATH"
+            "（或讀不到 MYMONEY_CREDENTIAL 那筆認證），略過"
+        )
         return
     if not Path(s.cert_path).is_file():
         print(f"  找不到憑證檔：TAISHIN_CERT_PATH 指向的檔案不存在（{Path(s.cert_path).name}）")
@@ -176,7 +179,7 @@ def check_kgi(settings) -> None:
     s = settings.kgi
     print("\n========== 凱基 kgisuperpy ==========")
     if not (s.person_id and s.password):
-        print("  .env 缺 KGI_PERSON_ID／KGI_PASSWORD，略過")
+        print("  .env 缺 KGI_PERSON_ID／KGI_PASSWORD（或讀不到 MYMONEY_CREDENTIAL 那筆認證），略過")
         return
     import kgisuperpy as kgi
 

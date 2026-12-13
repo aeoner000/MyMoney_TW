@@ -5,7 +5,9 @@ from decimal import Decimal
 
 import pytest
 
+from mymoney import config
 from mymoney.config import ConfigError, load_settings
+from mymoney.credentials import read_credential
 from mymoney.fees import FeeSchedule
 from mymoney.manual import make_cash_flow, make_manual_trade, parse_history_csv
 from mymoney.models import CashFlowKind, HistoryKind, Side
@@ -110,6 +112,41 @@ def test_rebate_day_setting(monkeypatch):
     monkeypatch.setenv("TAISHIN_FEE_REBATE_DAY", "31")
     with pytest.raises(ConfigError):
         load_settings(env_file=None)
+
+
+def test_shared_credential_is_used_for_both_brokers(monkeypatch):
+    asked = []
+    monkeypatch.setattr(config, "read_credential", lambda name: asked.append(name) or ("a100000001", "shared-secret"))
+    monkeypatch.setenv("MYMONEY_CREDENTIAL", " Securities ")
+    monkeypatch.setenv("KGI_PERSON_ID", "old-id")
+    monkeypatch.setenv("KGI_PASSWORD", "old-secret")
+    s = load_settings(env_file=None)
+    assert asked == ["Securities"]
+    assert (s.kgi.person_id, s.kgi.password) == ("A100000001", "shared-secret")
+    assert (s.taishin.personal_id, s.taishin.password) == ("A100000001", "shared-secret")
+    assert "shared-secret" not in repr(s) and "A100000001" not in repr(s)
+
+
+def test_missing_credential_does_not_fall_back_to_env(monkeypatch):
+    monkeypatch.setattr(config, "read_credential", lambda name: ("", ""))
+    monkeypatch.setenv("MYMONEY_CREDENTIAL", "Securities")
+    monkeypatch.setenv("KGI_PERSON_ID", "old-id")
+    monkeypatch.setenv("KGI_PASSWORD", "old-secret")
+    s = load_settings(env_file=None)
+    assert (s.kgi.person_id, s.kgi.password) == ("", "")
+
+
+def test_without_credential_name_env_values_are_used(monkeypatch):
+    monkeypatch.setattr(config, "read_credential", lambda name: pytest.fail("不應讀認證管理員"))
+    monkeypatch.delenv("MYMONEY_CREDENTIAL", raising=False)
+    monkeypatch.setenv("KGI_PASSWORD", "kgi-secret")
+    monkeypatch.setenv("TAISHIN_PASSWORD", "taishin-secret")
+    s = load_settings(env_file=None)
+    assert (s.kgi.password, s.taishin.password) == ("kgi-secret", "taishin-secret")
+
+
+def test_unknown_credential_returns_empty():
+    assert read_credential("MyMoney_TW-test-not-exist") == ("", "")
 
 
 def test_parse_history_csv():

@@ -207,7 +207,10 @@ class KgiBroker:
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if not settings.person_id or not settings.password:
-            raise RuntimeError("請在 .env 設定 KGI_PERSON_ID 與 KGI_PASSWORD")
+            raise RuntimeError(
+                "請在 .env 設定 KGI_PERSON_ID 與 KGI_PASSWORD"
+                "（有填 MYMONEY_CREDENTIAL 時，檢查認證管理員裡那筆認證的名稱與內容）"
+            )
         self._fees = fees
         self._poll_seconds = poll_seconds
         self._monotonic = monotonic

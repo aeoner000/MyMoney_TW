@@ -72,6 +72,7 @@ uv run streamlit run dashboard/app.py     # 瀏覽器會開啟儀表板
 | `mymoney/scheduler.py` | 讀取、修改每日同步排程（Windows 工作排程器）的時間與啟用狀態 |
 | `mymoney/manual.py` | 手動輸入的檢查與建立 |
 | `mymoney/config.py` | 從環境變數／`.env` 讀設定 |
+| `mymoney/credentials.py` | 從 Windows 認證管理員讀券商帳密（只讀） |
 | `mymoney/brokers/` | 成交來源：`base.py` 介面、`mock.py` 模擬、`taishin.py` 台新、`kgi.py` 凱基 |
 | `mymoney/quotes/` | 報價來源：`base.py` 介面、`twse.py` 證交所公開即時報價、`history.py` 證交所／櫃買歷史收盤價、`mock.py` 模擬 |
 | `dashboard/app.py` | Streamlit 儀表板 |

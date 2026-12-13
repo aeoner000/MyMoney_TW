@@ -284,7 +284,11 @@ class TaishinBroker:
             if not v
         ]
         if missing:
-            raise RuntimeError("請在 .env 設定 " + "、".join(missing))
+            raise RuntimeError(
+                "請在 .env 設定 "
+                + "、".join(missing)
+                + "（有填 MYMONEY_CREDENTIAL 時，檢查認證管理員裡那筆認證的名稱與內容）"
+            )
         self._clock = clock
         self._monotonic = monotonic
         self._poll_seconds = poll_seconds

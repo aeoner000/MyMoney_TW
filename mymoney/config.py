@@ -9,6 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from mymoney.credentials import read_credential
 from mymoney.fees import DEFAULT_FEES, FeeSchedule
 
 
@@ -124,6 +125,15 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         )
         for name, prefix in (("taishin", "TAISHIN"), ("kgi", "KGI"))
     }
+    # 指定認證名稱後，兩家的身分證字號與密碼都只用那一筆，不和 .env 的值混用
+    credential = env("MYMONEY_CREDENTIAL", "").strip()
+    if credential:
+        person_id, password = read_credential(credential)
+        person_id = person_id.upper()
+        taishin_login = kgi_login = (person_id, password)
+    else:
+        taishin_login = (env("TAISHIN_PERSONAL_ID", "").strip(), env("TAISHIN_PASSWORD", ""))
+        kgi_login = (env("KGI_PERSON_ID", ""), env("KGI_PASSWORD", ""))
     return Settings(
         db_path=Path(env("MYMONEY_DB_PATH", "data/mymoney.db")),
         brokers=brokers,
@@ -134,15 +144,15 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         trade_poll_seconds=_int("MYMONEY_TRADE_POLL_SECONDS", 15, 3),
         sync_seconds=_int("MYMONEY_SYNC_SECONDS", 3600, 60),
         taishin=TaishinSettings(
-            personal_id=env("TAISHIN_PERSONAL_ID", "").strip(),
-            password=env("TAISHIN_PASSWORD", ""),
+            personal_id=taishin_login[0],
+            password=taishin_login[1],
             cert_path=env("TAISHIN_CERT_PATH", "").strip().strip('"'),
             cert_password=env("TAISHIN_CERT_PASSWORD", ""),
             account=env("TAISHIN_ACCOUNT", "").strip(),
         ),
         kgi=KgiSettings(
-            person_id=env("KGI_PERSON_ID", ""),
-            password=env("KGI_PASSWORD", ""),
+            person_id=kgi_login[0],
+            password=kgi_login[1],
             simulation=_bool("KGI_SIMULATION", True),
             account=env("KGI_ACCOUNT", "").strip(),
         ),
