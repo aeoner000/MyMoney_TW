@@ -1,5 +1,6 @@
 """同步流程測試：多來源、錯誤隔離、報價沿用、歷史節流、對帳。"""
 
+import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -272,3 +273,111 @@ def test_backfill_closes_waits_for_unpublished_day_and_retries_after_failure():
     closes.through = date(2026, 12, 8)
     clock.t = datetime(2026, 12, 9, 16, 0)
     assert tracker.refresh(force=True).closes_filled == [date(2026, 12, 8)]
+
+
+def test_backfilled_close_includes_rebate_paid_in_the_gap():
+    """沒開程式的期間跨過折讓退回日：補的收盤總價值要含已退回的折讓。"""
+    from mymoney.fees import FeeSchedule
+
+    closes = FakeCloses(through=date(2026, 12, 11))
+    closes.data = {
+        "0050": dict.fromkeys([date(2026, 12, d) for d in (9, 10, 11)], Decimal("200")),
+        "2330": dict.fromkeys([date(2026, 12, d) for d in (9, 10, 11)], Decimal("100")),
+    }
+    clock = Clock(datetime(2026, 12, 9, 20, 0))
+    st = Storage(":memory:")
+    st.add_cash_flow(CashFlow("f1", CashFlowKind.DEPOSIT, Decimal("201425"), datetime(2026, 11, 1, 8)))
+    at = datetime(2026, 11, 20, 10)
+    st.add_trades([Trade("taishin", "a", "2330", Side.BUY, 1000, Decimal("100"), Decimal("1425"), Decimal(0), at)], at)
+    monthly = FeeSchedule(discount=Decimal("0.3"), monthly_rebate=True)
+    tracker = Tracker(st, [], FlakyQuotes(), clock=clock, close_source=closes, fees_for=lambda _b: monthly)
+    tracker.refresh(force=True)
+    clock.t = datetime(2026, 12, 12, 14, 0)
+    assert date(2026, 12, 11) in tracker.refresh(force=True).closes_filled
+    daily = {d: eq for d, _dep, _c, _m, eq in st.daily_equity()}
+    assert daily[date(2026, 12, 11)] == Decimal("100000") + Decimal("100000") + Decimal("997")
+
+
+# ---- 背景同步：查券商時畫面不用等 ----
+class GatedBroker(MockBroker):
+    """等 gate 打開才回傳成交，用來模擬很慢的券商。"""
+
+    def __init__(self, clock) -> None:
+        super().__init__(clock=clock)
+        self.gate = threading.Event()
+        self.started = threading.Event()
+        self.calls = 0
+
+    def fetch_new_trades(self):
+        self.calls += 1
+        self.started.set()
+        assert self.gate.wait(10)
+        return super().fetch_new_trades()
+
+    def fetch_holdings(self):
+        return None  # 不提供庫存；原本的實作會再呼叫一次 fetch_new_trades，影響計數
+
+
+def _wait(tracker):
+    tracker._thread.join(10)
+    assert not tracker.syncing
+
+
+def test_view_works_while_background_sync_is_running_and_saves_nothing():
+    clock = Clock(NOW)
+    st = _storage()
+    buy = Trade("x", "b1", "2454", Side.BUY, 1000, Decimal("900"), Decimal(0), Decimal(0), NOW.replace(hour=9))
+    st.add_trades([buy], NOW)
+    broker = GatedBroker(clock)
+    tracker = Tracker(st, [broker], FlakyQuotes(), clock=clock, sync_seconds=3600)
+
+    assert tracker.start_sync()
+    assert broker.started.wait(10) and tracker.syncing
+    assert not tracker.start_sync(force=True)  # 已經在同步：不會再開一個
+    r = tracker.view()
+    assert r.last_sync_at is None and not r.synced
+    assert r.snapshot.market_value == Decimal("900000")  # 還沒有報價，先用成本
+    assert st.equity_history() == []  # 成本估的總價值不能寫進走勢
+
+    broker.gate.set()
+    _wait(tracker)
+    assert broker.calls == 1
+    r = tracker.view()
+    assert r.last_sync_at == NOW and {p.symbol for p in r.snapshot.positions} == {"2330", "2317", "2454"}
+    assert all(p.market_price is not None for p in r.snapshot.positions)
+    assert len(st.equity_history()) == 1
+    assert not tracker.start_sync()  # 還沒到下次查詢時間
+    assert tracker.start_sync(force=True)  # 立即更新
+    _wait(tracker)
+    assert broker.calls == 2
+
+
+def test_lazy_tracker_connects_on_first_sync_and_view_keeps_warnings(tmp_path):
+    settings = Settings(db_path=tmp_path / "x.db", brokers=("mock", "kgi"), quote_source="mock")
+    tracker = Tracker.from_settings(settings, Storage(settings.db_path), lazy=True)
+    assert tracker.sources == [] and tracker.startup_warnings == []  # 還沒登入
+    tracker.start_sync()
+    _wait(tracker)
+    assert [s.name for s in tracker.sources] == ["mock"]
+    for _ in range(2):  # 警告留到下次同步，不會因為重畫就消失
+        assert any("kgi" in w for w in tracker.view().warnings)
+
+
+def test_background_sync_crash_becomes_warning_and_waits_for_next_interval(monkeypatch):
+    clock = Clock(NOW)
+    tracker = Tracker(_storage(), [], MockQuotes(clock=clock), clock=clock, sync_seconds=3600)
+
+    def crash(*_args):
+        raise RuntimeError("壞掉了")
+
+    with monkeypatch.context() as m:
+        m.setattr(tracker, "_finalize_history", crash)
+        tracker.start_sync()
+        _wait(tracker)
+    r = tracker.view()
+    assert any("同步失敗" in w and "壞掉了" in w for w in r.warnings) and r.last_sync_at is None
+    assert not tracker.start_sync()  # 不會一直重試
+    clock.t = NOW + timedelta(hours=1)
+    assert tracker.start_sync()
+    _wait(tracker)
+    assert tracker.view().warnings == []

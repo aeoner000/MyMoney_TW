@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from html import escape
@@ -72,6 +73,7 @@ MOBILE_CARDS = {
     "紀錄": "card_feed",
 }
 FEED_LIMIT = 12
+SYNC_POLL_SECONDS = 2  # 背景同步時，每隔幾秒看一次完成了沒
 
 # 色票：深色交易終端；紅漲綠跌只用在損益與買賣
 MUTED = "#8b97a6"
@@ -256,7 +258,8 @@ def get_storage(path: str) -> Storage:
 
 @st.cache_resource
 def get_tracker(path: str) -> Tracker:
-    return Tracker.from_settings(settings, get_storage(path))
+    # lazy：登入券商也放到背景同步裡做，第一次打開不用等登入
+    return Tracker.from_settings(settings, get_storage(path), lazy=True)
 
 
 storage = get_storage(str(settings.db_path))
@@ -346,7 +349,16 @@ def privacy_notice() -> bool:
 
 
 # ---------------- 彈出視窗 ----------------
-@st.dialog("記一筆本金／股利")
+def open_dialog(dialog: Callable[..., None], *args: object) -> None:
+    """開視窗並記下來：視窗開著時背景同步完成也先不重畫，避免把輸入到一半的視窗關掉。
+
+    視窗關掉會整頁重跑（on_dismiss），live_panel 開頭會清掉這個記號並顯示最新資料。
+    """
+    st.session_state["dialog_open"] = True
+    dialog(*args)
+
+
+@st.dialog("記一筆本金／股利", on_dismiss="rerun")
 def cash_flow_dialog() -> None:
     st.caption("投入、提出現金，或補登股利與手續費退佣")
     with st.form("cash_flow", clear_on_submit=True, border=False):
@@ -366,7 +378,7 @@ def cash_flow_dialog() -> None:
                 st.error(str(e))
 
 
-@st.dialog("全部成交", width="large")
+@st.dialog("全部成交", width="large", on_dismiss="rerun")
 def trades_dialog() -> None:
     trades = list(reversed(storage.list_trades()))
     if not trades:
@@ -443,7 +455,7 @@ def trades_dialog() -> None:
                 st.rerun()
 
 
-@st.dialog("本金與股利", width="large")
+@st.dialog("本金與股利", width="large", on_dismiss="rerun")
 def flows_dialog(r: RefreshResult) -> None:
     flows = list(reversed(storage.list_cash_flows()))
     if r.pending_rebates:
@@ -502,7 +514,7 @@ def flows_dialog(r: RefreshResult) -> None:
                 st.rerun()
 
 
-@st.dialog("排程設定")
+@st.dialog("排程設定", on_dismiss="rerun")
 def schedule_dialog() -> None:
     st.caption(
         "每日自動同步：時間到就在背景查一次成交、庫存與報價，並記下總價值（只讀、不下單）；那時沒開機，開機後補跑一次。"
@@ -549,7 +561,7 @@ def schedule_dialog() -> None:
     )
 
 
-@st.dialog("帳戶與對帳", width="large")
+@st.dialog("帳戶與對帳", width="large", on_dismiss="rerun")
 def accounts_dialog(r: RefreshResult) -> None:
     quote_name = QUOTE_LABELS.get(settings.quote_source, settings.quote_source)
     st.caption(
@@ -599,7 +611,7 @@ def accounts_dialog(r: RefreshResult) -> None:
                 "差額（券商 − 帳本）": st.column_config.NumberColumn(format="%+,.0f"),
             },
         )
-    plans = tracker.opening_plans()
+    plans = [] if tracker.syncing else tracker.opening_plans()  # 同步中可能正在自動匯入，先不提供
     if plans:
         st.info(f"偵測到 {len(plans)} 檔可補匯入的期初持股（以券商平均成本轉入，不影響剩餘資金）。")
         if st.button("補匯入期初持股", type="primary", key="import_opening_btn"):
@@ -611,8 +623,13 @@ def accounts_dialog(r: RefreshResult) -> None:
 
 
 # ---------------- 提醒 ----------------
-def collect_alerts(r: RefreshResult) -> list[tuple[str, str]]:
-    """（標題, 內容）；同步結果的好消息用 toast，需要注意的收進提醒清單。"""
+def notify_sync_result() -> None:
+    """同步的好消息用 toast 通知；每次同步在同一個頁面只通知一次，打開頁面之前就完成的不通知。"""
+    r = tracker.last_result
+    done = r.as_of if r is not None else None
+    if st.session_state.setdefault("notified_sync", done) == done or r is None:
+        return
+    st.session_state["notified_sync"] = done
     for f in r.finalized:
         st.toast(
             f"{broker_label(f.broker)}：已用對帳單補齊 {f.start:%m/%d}～{f.end:%m/%d} 成交 {f.trades} 筆", icon="✅"
@@ -623,6 +640,10 @@ def collect_alerts(r: RefreshResult) -> list[tuple[str, str]]:
             + "、".join(f"{broker_label(t.broker)} {t.symbol} {t.quantity:,} 股" for t in r.opening_imported),
             icon="✅",
         )
+
+
+def collect_alerts(r: RefreshResult) -> list[tuple[str, str]]:
+    """需要注意的事（標題, 內容），收進提醒清單。"""
     alerts = [("同步警告", w) for w in r.warnings]
     for d in r.holdings_diffs:
         alerts.append(
@@ -638,7 +659,7 @@ def collect_alerts(r: RefreshResult) -> list[tuple[str, str]]:
             alerts.append(("還沒有輸入本金", "請按右上「＋ 本金／股利」輸入交割戶現在的現金。"))
         elif s.cash < 0:
             alerts.append(("剩餘資金是負數", "本金可能少記了，或有成交重複。"))
-        if s.missing_quotes:
+        if s.missing_quotes and r.last_sync_at is not None:  # 第一次同步完成前本來就沒有報價
             alerts.append(("取不到報價", f"暫以成本計算市值：{'、'.join(s.missing_quotes)}"))
     return alerts
 
@@ -660,12 +681,15 @@ def top_bar(r_holder: dict) -> bool:
     )
     force = c_sync.button("立即更新", key="refresh_btn", width="stretch", help="向券商查成交、庫存，並更新報價")
     if c_add.button("＋ 本金／股利", key="open_cash_modal", type="primary", width="stretch"):
-        cash_flow_dialog()
+        open_dialog(cash_flow_dialog)
     return force
 
 
-def render_status(slot, r: RefreshResult) -> None:
-    synced = f"{r.last_sync_at:%m/%d %H:%M}" if r.last_sync_at else "尚未查詢"
+def render_status(slot, r: RefreshResult, syncing: bool) -> None:
+    synced = f"同步 {r.last_sync_at:%m/%d %H:%M}" if r.last_sync_at else "尚未同步"
+    if syncing:
+        hint = "同步中…" if r.last_sync_at else "同步中…持股暫以成本計"
+        synced = f"<span style='color:{ACCENT}' data-metric='syncing'>{hint}</span>"
     brokers = "".join(
         f"<span class='mm-st-extra'><span class='mm-down'>●</span> {escape(broker_label(b))}</span>"
         for b in settings.brokers
@@ -677,7 +701,7 @@ def render_status(slot, r: RefreshResult) -> None:
         "<path d='M4 16l5.5-5.5 4 4L20 7M16 7h4v4' stroke='#0b0f14' stroke-width='2.6' stroke-linecap='round' "
         "stroke-linejoin='round'/></svg></div>"
         "<span class='mm-brand'>我的錢</span><span class='mm-chip'>唯讀 · 不下單</span>"
-        f"<span class='mm-status mm-n'>{brokers}<span>同步 {synced}</span>"
+        f"<span class='mm-status mm-n'>{brokers}<span>{synced}</span>"
         f"<span class='mm-st-extra'>{escape(quote)}</span>"
         f"<span class='mm-st-extra'>每 {settings.sync_seconds // 60} 分鐘自動更新</span></span></div>",
         unsafe_allow_html=True,
@@ -693,6 +717,13 @@ def render_alerts(slot, alerts: list[tuple[str, str]]) -> None:
                 st.markdown(f"**{title}**  \n{body}")
 
 
+def today_change(s: PortfolioSnapshot, r: RefreshResult) -> tuple[Decimal, Decimal | None] | None:
+    """今日損益；第一次同步完成前沒有報價（市值暫用成本），算出來會是假的漲跌，先不顯示。"""
+    if r.last_sync_at is None:
+        return None
+    return change_since_previous_day(storage.daily_equity(), r.as_of.date(), s.total_equity, s.net_deposit)
+
+
 def kpi_row(s: PortfolioSnapshot, r: RefreshResult) -> None:
     eq = s.total_equity
 
@@ -700,9 +731,10 @@ def kpi_row(s: PortfolioSnapshot, r: RefreshResult) -> None:
         return f"{v / eq * 100:.1f}%" if eq > 0 else "—"
 
     month_rebate = rebate_for_month(r.pending_rebates, r.as_of)
-    today = change_since_previous_day(storage.daily_equity(), r.as_of.date(), eq, s.net_deposit)
+    today = today_change(s, r)
     if today is None:
-        today_val, today_sub, today_tone = "—", "需要前一天的紀錄", ""
+        today_val, today_tone = "—", ""
+        today_sub = "需要前一天的紀錄" if r.last_sync_at else "同步完成後顯示"
     else:
         today_val, today_sub, today_tone = money(today[0], sign=True), pct_text(today[1]), tone(today[0])
     ret_tone = tone(s.total_return)
@@ -969,8 +1001,7 @@ def pnl_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
             "損益", PNL_TABS, default=PNL_TABS[0], required=True, key="pnl_tab", label_visibility="collapsed"
         )
         if tab == PNL_TABS[0]:
-            today = change_since_previous_day(storage.daily_equity(), r.as_of.date(), s.total_equity, s.net_deposit)
-            body, foot = yearly_html(s, tracker.yearly_gains(s), today)
+            body, foot = yearly_html(s, tracker.yearly_gains(s), today_change(s, r))
         elif tab == PNL_TABS[1]:
             years = {y.year: y for y in tracker.yearly_gains(s)}  # 新到舊，預設今年
             # 年份放在分頁下方自己一列：標題列太窄，放同一列會擠到分頁按鈕
@@ -998,9 +1029,9 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
         )
         if h_all.button("全部", key="open_feed_all", width="stretch"):
             if tab == FEED_TABS[0]:
-                trades_dialog()
+                open_dialog(trades_dialog)
             else:
-                flows_dialog(r)
+                open_dialog(flows_dialog, r)
         names = {p.symbol: p.name for p in s.positions}
         items = []
         if tab == FEED_TABS[0]:
@@ -1046,9 +1077,9 @@ def accounts_card(r: RefreshResult) -> None:
         h_title, h_sched, h_btn = st.columns([2.4, 1, 1], vertical_alignment="center")
         h_title.markdown("<span class='mm-h'>帳戶與對帳</span>", unsafe_allow_html=True)
         if h_sched.button("排程", key="open_schedule", width="stretch", help="設定每天自動同步的時間"):
-            schedule_dialog()
+            open_dialog(schedule_dialog)
         if h_btn.button("明細", key="open_accounts", width="stretch"):
-            accounts_dialog(r)
+            open_dialog(accounts_dialog, r)
         diff_by_broker: dict[str, int] = {}
         for d in r.holdings_diffs:
             diff_by_broker[d.broker] = diff_by_broker.get(d.broker, 0) + 1
@@ -1088,13 +1119,26 @@ def mobile_tab_css(tab: str) -> str:
     return f"<style>@media (max-width: 640px) {{ {', '.join(rules)} {{ display: none !important; }} {kpi} }}</style>"
 
 
+def watch_sync() -> None:
+    """同步期間每隔幾秒執行一次：背景同步完成就重畫整頁；有視窗開著時等視窗關掉再說。"""
+    if not tracker.syncing and not st.session_state.get("dialog_open"):
+        st.rerun()
+
+
 @st.fragment(run_every=settings.sync_seconds)
 def live_panel() -> None:
+    """先用資料庫畫出全部內容，券商與報價在背景查，查完再重畫（查詢可能要一兩分鐘，不能讓畫面空著）。"""
+    st.session_state["dialog_open"] = False
     slots: dict = {}
     force = top_bar(slots)
-    r = tracker.refresh(force=force)
-    render_status(slots["status"], r)
+    tracker.start_sync(force=force)
+    syncing = tracker.syncing  # 先記下來：畫到一半才同步完的話，最後的 watch_sync 會馬上重畫
+    r = tracker.view()
+    render_status(slots["status"], r, syncing)
     render_alerts(slots["alerts"], collect_alerts(r))
+    notify_sync_result()
+    if syncing:
+        st.fragment(watch_sync, run_every=SYNC_POLL_SECONDS)()
     if r.ledger_error:
         st.error(f"帳本計算失敗：{r.ledger_error}", icon="⛔")
     s = r.snapshot

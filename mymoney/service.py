@@ -1,11 +1,13 @@
 """同步流程：向各券商取成交寫入資料庫 → 取報價 → 算本金價值 → 記錄歷史 → 與券商庫存對帳。
 
 每次 refresh() 都可以重複呼叫：成交依（券商, 成交序號）去重，不會重複記帳。
+畫面用 start_sync()（背景同步）加 view()（只用資料庫與上次報價），查券商時畫面不用等。
 單一來源出錯只會變成警告，不會讓整個畫面停掉。
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -148,8 +150,10 @@ class Tracker:
         sync_seconds: int = 0,
         auto_opening: bool = False,
         close_source: CloseSource | None = None,
+        connect: Callable[[], tuple[list[TradeSource], list[str]]] | None = None,
     ) -> None:
         self.storage = storage
+        self._connect = connect  # 延後到第一次同步才登入券商；回傳（來源, 警告）
         self.close_source = close_source  # 歷史收盤價：補沒開程式那幾天的收盤總價值；None = 不補
         self.sync_seconds = sync_seconds  # 自動查詢間隔；0 = 每次 refresh 都查（測試、命令列用）
         # True：券商第一次查到庫存、帳本還沒有這家的期初持股時，自動匯入（之後的差異只提示，不自動補）
@@ -167,18 +171,32 @@ class Tracker:
         self._holdings_checked_at: datetime | None = None
         self._positions: dict[str, list[BrokerPosition]] = {}  # 最近一次對帳查到的券商庫存（含成本）
         self._last_sync: datetime | None = None
+        self._last_attempt: datetime | None = None  # 最近一次嘗試同步（含失敗），失敗後不會馬上一直重試
+        self._last_result: RefreshResult | None = None  # 最近一次同步的結果，給 view() 沿用警告
+        self._sync_error: str | None = None  # 背景同步整個失敗時的訊息
+        self._sync_lock = threading.Lock()  # 同一時間只有一個同步在跑
+        self._start_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
         self._history_blocked: set[str] = set()  # 對帳單還沒定稿成功的券商：先不提供期初持股匯入
 
     @classmethod
-    def from_settings(cls, settings: Settings, storage: Storage) -> Tracker:
-        """依設定建立來源；登入失敗或缺設定的來源略過並留下警告。"""
-        sources: list[TradeSource] = []
-        warnings: list[str] = []
-        for name in settings.brokers:
-            try:
-                sources.append(create_trade_source(name, settings, storage.list_trades(broker=name)))
-            except Exception as e:  # noqa: BLE001 — 任何來源失敗都不能擋住其他來源
-                warnings.append(f"{name} 無法啟用：{e}")
+    def from_settings(cls, settings: Settings, storage: Storage, lazy: bool = False) -> Tracker:
+        """依設定建立來源；登入失敗或缺設定的來源略過並留下警告。
+
+        lazy=True：先不登入，第一次同步時才登入（畫面用，登入要花時間，不能擋住畫面）。
+        """
+
+        def connect() -> tuple[list[TradeSource], list[str]]:
+            sources: list[TradeSource] = []
+            warnings: list[str] = []
+            for name in settings.brokers:
+                try:
+                    sources.append(create_trade_source(name, settings, storage.list_trades(broker=name)))
+                except Exception as e:  # noqa: BLE001 — 任何來源失敗都不能擋住其他來源
+                    warnings.append(f"{name} 無法啟用：{e}")
+            return sources, warnings
+
+        sources, warnings = ([], []) if lazy else connect()
         return cls(
             storage,
             sources,
@@ -189,67 +207,127 @@ class Tracker:
             sync_seconds=settings.sync_seconds,
             auto_opening=True,
             close_source=TwHistoryCloses() if settings.quote_source == "twse" else None,
+            connect=connect if lazy else None,
         )
 
     def sync_due(self, now: datetime) -> bool:
-        if self._last_sync is None or self.sync_seconds <= 0:
+        if self._last_attempt is None or self.sync_seconds <= 0:
             return True
         # 留 5 秒誤差：畫面計時器剛好到點時不會因為差幾毫秒而跳過
-        return now - self._last_sync >= timedelta(seconds=max(self.sync_seconds - 5, 0))
+        return now - self._last_attempt >= timedelta(seconds=max(self.sync_seconds - 5, 0))
 
     def refresh(self, force: bool = False) -> RefreshResult:
-        """force=True 或到了查詢時間才向券商、報價來源查詢；否則只用資料庫與上次報價重算。"""
-        result = RefreshResult(as_of=self._clock(), snapshot=None, warnings=list(self.startup_warnings))
-        result.synced = force or self.sync_due(result.as_of)
-        failed: set[str] = set()
-        if result.synced:
-            self._finalize_history(result)
-            self._load_prestart_fees(result)
-            for src in self.sources:
-                try:
-                    result.new_trades += self.storage.add_trades(src.fetch_new_trades(), recorded_at=result.as_of)
-                except Exception as e:  # noqa: BLE001
-                    failed.add(src.name)
-                    result.warnings.append(f"{src.name} 查詢成交失敗：{e}")
-                result.warnings += [f"{src.name} 略過：{m}" for m in getattr(src, "skipped", [])]
+        """force=True 或到了查詢時間才向券商、報價來源查詢（等查完才回傳）；否則等同 view()。"""
+        if not (force or self.sync_due(self._clock())):
+            return self.view()
+        with self._sync_lock:
+            return self._sync()
 
-        self._check_holdings(result, run=result.synced or bool(result.finalized))
-        if result.synced and self.auto_opening:
+    # ---- 畫面用：背景同步，畫面不用等 ----
+    @property
+    def last_result(self) -> RefreshResult | None:
+        """最近一次成功完成的同步結果。"""
+        return self._last_result
+
+    @property
+    def syncing(self) -> bool:
+        """背景同步是否還在跑。"""
+        return self._thread is not None and self._thread.is_alive()
+
+    def start_sync(self, force: bool = False) -> bool:
+        """到了查詢時間（或 force）就在背景同步，馬上返回；已經在同步時不會再開一個。回傳是否新開了同步。"""
+        with self._start_lock:
+            if self.syncing or not (force or self.sync_due(self._clock())):
+                return False
+            self._thread = threading.Thread(target=self._sync_in_background, name="mymoney-sync", daemon=True)
+            self._thread.start()
+            return True
+
+    def _sync_in_background(self) -> None:
+        with self._sync_lock:
+            try:
+                self._sync()
+            except Exception as e:  # noqa: BLE001 — 背景執行緒的錯誤要變成畫面上的警告，不能無聲消失
+                self._sync_error = f"同步失敗，下次再試：{e}"
+                self._last_attempt = self._clock()
+
+    def view(self) -> RefreshResult:
+        """只用資料庫、上次報價與上次查到的庫存重算，不向外查詢；警告沿用最近一次同步的。
+
+        還沒同步過（沒有報價，市值暫用成本）或正在同步時，不寫入本金走勢，避免記到不完整的總價值。
+        """
+        last = self._last_result
+        warnings = list(last.warnings if last is not None else self.startup_warnings)
+        if self._sync_error:
+            warnings.append(self._sync_error)
+        result = RefreshResult(as_of=self._clock(), snapshot=None, warnings=warnings)
+        if last is not None:
+            result.stale_quotes = last.stale_quotes
+        result.last_sync_at = self._last_sync
+        self._check_holdings(result, run=False)
+        self._build_snapshot(result, self.storage.list_trades())
+        if self._last_sync is not None and not self.syncing:
+            self._save_snapshot(result)
+        return result
+
+    def _sync(self) -> RefreshResult:
+        """向券商與報價來源查詢一次；呼叫前要先取得 _sync_lock。"""
+        if self._connect is not None:
+            self.sources, self.startup_warnings = self._connect()
+            self._connect = None
+        result = RefreshResult(as_of=self._clock(), snapshot=None, warnings=list(self.startup_warnings), synced=True)
+        failed: set[str] = set()
+        self._finalize_history(result)
+        self._load_prestart_fees(result)
+        for src in self.sources:
+            try:
+                result.new_trades += self.storage.add_trades(src.fetch_new_trades(), recorded_at=result.as_of)
+            except Exception as e:  # noqa: BLE001
+                failed.add(src.name)
+                result.warnings.append(f"{src.name} 查詢成交失敗：{e}")
+            result.warnings += [f"{src.name} 略過：{m}" for m in getattr(src, "skipped", [])]
+
+        self._check_holdings(result, run=True)
+        if self.auto_opening:
             self._auto_import_opening(result, failed)
 
         trades = self.storage.list_trades()
         held = sorted(s for s, q in holdings_by_symbol(trades).items() if q > 0)
-        if held and result.synced:
+        if held:
             try:
                 fresh = self.quote_source.fetch_quotes(held)
             except Exception as e:  # noqa: BLE001
                 fresh = {}
                 result.warnings.append(f"報價更新失敗，暫用上次報價：{e}")
-            self._quotes.update(fresh)
+            self._quotes = {**self._quotes, **fresh}  # 換成新的 dict：畫面可能同時在讀
             result.stale_quotes = tuple(s for s in held if s not in fresh and s in self._quotes)
 
+        result.as_of = self._clock()
+        self._post_rebates(trades, result.as_of)  # 要在收盤補值之前：退回日之後的補值才會含已退的折讓
+        self._backfill_closes(result)
+        self._build_snapshot(result, trades)
+        self._save_snapshot(result)
+        self._last_sync = self._last_attempt = result.last_sync_at = result.as_of
+        self._sync_error = None
+        self._last_result = result
+        return result
+
+    def _build_snapshot(self, result: RefreshResult, trades: list[Trade]) -> None:
+        quotes = self._quotes
         result.as_of = self._clock()  # 取在報價之後，剛抓到的報價才不會被當成未來資料
         result.pending_rebates = self._post_rebates(trades, result.as_of)
-        if result.synced:
-            self._backfill_closes(result)
         try:
             receivable = sum((p.amount for p in result.pending_rebates), Decimal(0))
-            result.snapshot = build_snapshot(
-                self.storage.list_cash_flows(), trades, self._quotes, result.as_of, receivable
-            )
+            result.snapshot = build_snapshot(self.storage.list_cash_flows(), trades, quotes, result.as_of, receivable)
         except LedgerError as e:
             result.ledger_error = str(e)
 
+    def _save_snapshot(self, result: RefreshResult) -> None:
         if result.snapshot is not None and (
             result.new_trades or self._last_saved is None or result.as_of - self._last_saved >= self._snapshot_every
         ):
             self.storage.save_snapshot(result.snapshot)
             self._last_saved = result.as_of
-
-        if result.synced:
-            self._last_sync = result.as_of
-        result.last_sync_at = self._last_sync
-        return result
 
     # ---- 收盤補值：沒開程式的日子用歷史收盤價估當天收盤總價值 ----
     def _backfill_closes(self, result: RefreshResult) -> None:
@@ -458,7 +536,7 @@ class Tracker:
                     result.warnings.append(f"{src.name} 查詢庫存失敗：{e}")
                     continue
                 if broker_qty is not None:
-                    self._broker_qty[src.name] = broker_qty
+                    self._broker_qty = {**self._broker_qty, src.name: broker_qty}
             self._holdings_checked_at = result.as_of
         diffs: list[HoldingsDiff] = []
         for broker, broker_qty in sorted(self._broker_qty.items()):
@@ -476,7 +554,7 @@ class Tracker:
             positions = src.fetch_positions()
             if positions is None:
                 return None
-            self._positions[src.name] = positions
+            self._positions = {**self._positions, src.name: positions}
             self._fresh_positions.add(src.name)
             return {p.symbol: p.quantity for p in positions}
         return src.fetch_holdings() if isinstance(src, HoldingsSource) else None

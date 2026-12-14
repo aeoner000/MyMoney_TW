@@ -6,7 +6,18 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from mymoney.service import Tracker
+
 APP = str(Path(__file__).resolve().parents[1] / "dashboard" / "app.py")
+REAL_START_SYNC = Tracker.start_sync
+
+
+def _sync_now(self, force=False):
+    """測試用：同步完才返回，畫面內容才固定；背景同步另有專門的測試。"""
+    due = force or self.sync_due(self._clock())
+    if due:
+        self.refresh(force=True)
+    return due
 
 
 @pytest.fixture
@@ -15,6 +26,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("MYMONEY_DB_PATH", str(tmp_path / "app.db"))
     monkeypatch.setenv("MYMONEY_BROKERS", "mock")
     monkeypatch.setenv("MYMONEY_QUOTES", "mock")
+    monkeypatch.setattr(Tracker, "start_sync", _sync_now)
     import streamlit as st
 
     st.cache_resource.clear()
@@ -114,7 +126,6 @@ def test_lifetime_history_yearly_pnl_and_full_chart(env, tmp_path):
 
     from mymoney.models import CashFlow, CashFlowKind, HistoryEvent, HistoryKind
     from mymoney.quotes.mock import MockQuotes
-    from mymoney.service import Tracker
     from mymoney.storage import Storage
 
     at = AppTest.from_file(APP, default_timeout=30).run()  # 第一次開啟：建立模擬帳本與期初本金
@@ -203,3 +214,37 @@ def test_privacy_mode_hides_amounts(env):
     at.button(key="toggle_privacy").click().run()
     assert not at.exception
     assert "••••••" not in _html(at)
+
+
+def test_page_is_drawn_while_sync_is_still_running(env, monkeypatch):
+    """券商很慢時，各區塊要先用資料庫的資料畫出來，不能整頁空白；同步完成後換成最新資料。"""
+    import threading
+
+    from mymoney.brokers.mock import MockBroker
+
+    monkeypatch.setattr(Tracker, "start_sync", REAL_START_SYNC)
+    gate = threading.Event()
+    original = MockBroker.fetch_new_trades
+
+    def slow(self):
+        assert gate.wait(30)
+        return original(self)
+
+    monkeypatch.setattr(MockBroker, "fetch_new_trades", slow)
+    try:
+        at = AppTest.from_file(APP, default_timeout=30).run()
+        assert not at.exception
+        html = _html(at)
+        assert "data-metric='syncing'" in html and "同步完成後顯示" in html
+        for label in ("總價值走勢", "持股", "各年合計", "帳戶與對帳"):
+            assert label in html
+        at.segmented_control(key="m_tab").set_value("持股").run()  # 同步中仍可切換分頁
+        assert not at.exception and "data-metric='syncing'" in _html(at)
+    finally:
+        gate.set()
+    for t in threading.enumerate():
+        if t.name == "mymoney-sync":
+            t.join(10)
+    at.run()
+    assert not at.exception
+    assert "data-metric='syncing'" not in _html(at) and "同步完成後顯示" not in _html(at)
