@@ -40,6 +40,8 @@ uv run streamlit run dashboard/app.py
 | `MYMONEY_SNAPSHOT_SECONDS` | `60` | 本金走勢最短記錄間隔（秒，最少 5） |
 | `MYMONEY_TRADE_POLL_SECONDS` | `15` | 向券商查成交的最短間隔（秒，最少 3） |
 | `MYMONEY_SYNC_SECONDS` | `3600` | 自動向券商、報價查詢的間隔（秒，最少 60）；畫面頂列另有「立即更新」按鈕 |
+| `MYMONEY_RELOGIN_HOURS` | `6` | 登入超過幾小時，下次同步前重新登入兩家券商（約 30～40 秒，在背景進行）；`0` = 不定時重新登入。儀表板開著不關時，舊的登入隔天會失效，查詢全部失敗 |
+| `MYMONEY_RELOGIN_ON_ERROR` | `true` | 券商查詢失敗時，重新登入那家券商並馬上重查一次；`false` = 只顯示警告。只重新登入曾經登入成功的券商，帳密錯誤時不會一直重試 |
 | `MYMONEY_CREDENTIAL` | 空 | Windows 認證管理員「一般認證」的名稱；填了就由那一筆提供台新與凱基共用的身分證字號與密碼（見第 5 節），兩家的身分證字號與密碼欄位不再使用 |
 | `TAISHIN_PERSONAL_ID`／`TAISHIN_PASSWORD` | 空 | 台新登入用身分證字號與密碼 |
 | `TAISHIN_CERT_PATH`／`TAISHIN_CERT_PASSWORD` | 空 | 憑證 e 管家匯出的 `.pfx` 完整路徑與憑證密碼 |

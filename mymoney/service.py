@@ -151,9 +151,18 @@ class Tracker:
         auto_opening: bool = False,
         close_source: CloseSource | None = None,
         connect: Callable[[], tuple[list[TradeSource], list[str]]] | None = None,
+        login: Callable[[str], TradeSource] | None = None,
+        relogin_after: timedelta | None = None,
+        relogin_on_error: bool = False,
     ) -> None:
         self.storage = storage
         self._connect = connect  # 延後到第一次同步才登入券商；回傳（來源, 警告）
+        # 重新登入一家券商：回傳新的來源。None = 不重新登入（測試、沒有券商時）
+        self._login = login
+        self.relogin_after = relogin_after  # 登入超過這段時間，下次同步前重新登入；None = 不定時
+        self.relogin_on_error = relogin_on_error  # 查詢失敗時重新登入那家券商並重查一次
+        self._logged_in_at: dict[str, datetime] = {}  # 成功登入過的券商與登入時間；只重新登入這些
+        self._failed: set[str] = set()  # 這次同步查詢失敗的券商
         self.close_source = close_source  # 歷史收盤價：補沒開程式那幾天的收盤總價值；None = 不補
         self.sync_seconds = sync_seconds  # 自動查詢間隔；0 = 每次 refresh 都查（測試、命令列用）
         # True：券商第一次查到庫存、帳本還沒有這家的期初持股時，自動匯入（之後的差異只提示，不自動補）
@@ -178,6 +187,8 @@ class Tracker:
         self._start_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._history_blocked: set[str] = set()  # 對帳單還沒定稿成功的券商：先不提供期初持股匯入
+        if login is not None and connect is None:
+            self._logged_in_at = {src.name: clock() for src in self.sources}
 
     @classmethod
     def from_settings(cls, settings: Settings, storage: Storage, lazy: bool = False) -> Tracker:
@@ -196,6 +207,9 @@ class Tracker:
                     warnings.append(f"{name} 無法啟用：{e}")
             return sources, warnings
 
+        def login(name: str) -> TradeSource:
+            return create_trade_source(name, settings, storage.list_trades(broker=name))
+
         sources, warnings = ([], []) if lazy else connect()
         return cls(
             storage,
@@ -208,6 +222,9 @@ class Tracker:
             auto_opening=True,
             close_source=TwHistoryCloses() if settings.quote_source == "twse" else None,
             connect=connect if lazy else None,
+            login=login,
+            relogin_after=timedelta(hours=settings.relogin_hours) if settings.relogin_hours else None,
+            relogin_on_error=settings.relogin_on_error,
         )
 
     def sync_due(self, now: datetime) -> bool:
@@ -271,12 +288,62 @@ class Tracker:
         return result
 
     def _sync(self) -> RefreshResult:
-        """向券商與報價來源查詢一次；呼叫前要先取得 _sync_lock。"""
+        """向券商與報價來源查詢一次；呼叫前要先取得 _sync_lock。
+
+        登入過久的券商先重新登入；查詢失敗的券商重新登入後整個重查一次（成交依序號去重，重查不會重複記帳）。
+        """
         if self._connect is not None:
             self.sources, self.startup_warnings = self._connect()
             self._connect = None
-        result = RefreshResult(as_of=self._clock(), snapshot=None, warnings=list(self.startup_warnings), synced=True)
-        failed: set[str] = set()
+            if self._login is not None:
+                self._logged_in_at = {src.name: self._clock() for src in self.sources}
+        notes = self._relogin(self._relogin_due())
+        result = self._sync_once(notes)
+        if self.relogin_on_error and self._failed & set(self._logged_in_at):
+            result = self._sync_once(notes + self._relogin(self._failed & set(self._logged_in_at)))
+        return result
+
+    def _relogin_due(self) -> set[str]:
+        """登入超過設定時間、或上次重新登入失敗（已沒有來源）的券商。"""
+        now = self._clock()
+        active = {src.name for src in self.sources}
+        return {
+            name
+            for name, at in self._logged_in_at.items()
+            if name not in active or (self.relogin_after is not None and now - at >= self.relogin_after)
+        }
+
+    def _relogin(self, names: set[str]) -> list[str]:
+        """重新登入指定的券商，回傳警告。只處理成功登入過的券商，避免帳密錯誤時一直重試被鎖。"""
+        if self._login is None or not names:
+            return []
+        warnings: list[str] = []
+        sources = list(self.sources)
+        for name in sorted(names & set(self._logged_in_at)):
+            index = next((i for i, src in enumerate(sources) if src.name == name), None)
+            if index is not None:
+                old = sources.pop(index)
+                if isinstance(old, Closeable):
+                    try:
+                        old.close()
+                    except Exception:  # noqa: BLE001, S110 — 舊的登入可能早已失效，登出失敗不影響重新登入
+                        pass
+            try:
+                fresh = self._login(name)
+            except Exception as e:  # noqa: BLE001
+                warnings.append(f"{name} 重新登入失敗，下次同步再試：{e}")
+                continue
+            sources.insert(len(sources) if index is None else index, fresh)
+            self._logged_in_at[name] = self._clock()
+        self.sources = sources  # 換成新的清單：畫面可能同時在讀
+        return warnings
+
+    def _sync_once(self, notes: list[str]) -> RefreshResult:
+        result = RefreshResult(
+            as_of=self._clock(), snapshot=None, warnings=list(self.startup_warnings) + notes, synced=True
+        )
+        self._failed = set()
+        failed = self._failed
         self._finalize_history(result)
         self._load_prestart_fees(result)
         for src in self.sources:
@@ -435,6 +502,7 @@ class Tracker:
                 kept = [t for t in history if t.traded_at.date() <= end]
                 written = self.storage.replace_history(src.name, start, end, kept, recorded_at=result.as_of)
             except Exception as e:  # noqa: BLE001
+                self._failed.add(src.name)
                 self._history_blocked.add(src.name)
                 result.warnings.append(f"{src.name} 查詢對帳單失敗，{start}～{yesterday} 下次同步再補：{e}")
                 continue
@@ -485,6 +553,7 @@ class Tracker:
                         if key in totals:
                             totals[key] += t.fee
             except Exception as e:  # noqa: BLE001
+                self._failed.add(src.name)
                 result.warnings.append(f"{src.name} 查詢記帳前手續費失敗，待退折讓暫時少算，下次同步再補：{e}")
                 continue
             self.storage.save_prestart_fees(src.name, totals)
@@ -533,6 +602,7 @@ class Tracker:
                 try:
                     broker_qty = self._fetch_broker_qty(src)
                 except Exception as e:  # noqa: BLE001
+                    self._failed.add(src.name)
                     result.warnings.append(f"{src.name} 查詢庫存失敗：{e}")
                     continue
                 if broker_qty is not None:

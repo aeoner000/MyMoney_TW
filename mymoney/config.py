@@ -44,6 +44,8 @@ class Settings:
     snapshot_seconds: int = 60  # 本金價值歷史最短記錄間隔
     trade_poll_seconds: int = 15  # 向券商查成交的最短間隔
     sync_seconds: int = 3600  # 自動向券商、報價來源查詢的間隔；畫面上的「立即更新」不受限制
+    relogin_hours: int = 6  # 登入超過幾小時就在下次同步前重新登入；0 = 不定時重新登入
+    relogin_on_error: bool = True  # 券商查詢失敗時，重新登入那家券商並重查一次
     taishin: TaishinSettings = field(default_factory=TaishinSettings)
     kgi: KgiSettings = field(default_factory=KgiSettings)
 
@@ -143,6 +145,8 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         snapshot_seconds=_int("MYMONEY_SNAPSHOT_SECONDS", 60, 5),
         trade_poll_seconds=_int("MYMONEY_TRADE_POLL_SECONDS", 15, 3),
         sync_seconds=_int("MYMONEY_SYNC_SECONDS", 3600, 60),
+        relogin_hours=_int("MYMONEY_RELOGIN_HOURS", 6, 0),
+        relogin_on_error=_bool("MYMONEY_RELOGIN_ON_ERROR", True),
         taishin=TaishinSettings(
             personal_id=taishin_login[0],
             password=taishin_login[1],

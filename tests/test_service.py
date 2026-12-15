@@ -381,3 +381,119 @@ def test_background_sync_crash_becomes_warning_and_waits_for_next_interval(monke
     assert tracker.start_sync()
     _wait(tracker)
     assert tracker.view().warnings == []
+
+
+# ---- 重新登入：儀表板長時間開著，券商登入會過期 ----
+class ExpiringBroker:
+    """模擬會過期的券商登入：expired 後每個查詢都失敗，重新登入會建立新的實例。"""
+
+    def __init__(self, name: str, log: list[str]) -> None:
+        self.name = name
+        self.expired = False
+        self.log = log
+        log.append(f"login {name}")
+
+    def fetch_new_trades(self):
+        if self.expired:
+            raise ValueError("EOF while parsing a value at line 1 column 0")
+        return []
+
+    def fetch_holdings(self):
+        if self.expired:
+            raise ValueError("EOF while parsing a value at line 1 column 0")
+        return {}
+
+    def close(self) -> None:
+        self.log.append(f"logout {self.name}")
+
+
+def _relogin_tracker(clock, log, fail_login=False, **kwargs):
+    created: list[ExpiringBroker] = []
+
+    def login(name):
+        if fail_login:
+            log.append(f"login {name} 失敗")
+            raise ConnectionError("連不上")
+        created.append(ExpiringBroker(name, log))
+        return created[-1]
+
+    first = ExpiringBroker("taishin", log)
+    created.append(first)
+    tracker = Tracker(_storage(), [first], MockQuotes(clock=clock), clock=clock, login=login, **kwargs)
+    return tracker, created
+
+
+def test_failed_query_relogins_and_retries_once():
+    clock, log = Clock(NOW), []
+    tracker, created = _relogin_tracker(clock, log, relogin_on_error=True)
+    created[0].expired = True
+    r = tracker.refresh()
+    assert log == ["login taishin", "logout taishin", "login taishin"]
+    assert tracker.sources == [created[1]]
+    assert not any("EOF" in w for w in r.warnings)  # 重查成功，舊的錯誤不再顯示
+
+
+def test_relogin_on_error_can_be_turned_off():
+    clock, log = Clock(NOW), []
+    tracker, created = _relogin_tracker(clock, log, relogin_on_error=False)
+    created[0].expired = True
+    r = tracker.refresh()
+    assert log == ["login taishin"]
+    assert any("taishin 查詢成交失敗" in w for w in r.warnings)
+
+
+def test_relogin_after_configured_hours():
+    clock, log = Clock(NOW), []
+    tracker, _ = _relogin_tracker(clock, log, relogin_after=timedelta(hours=6))
+    clock.t = NOW + timedelta(hours=5, minutes=59)
+    tracker.refresh()
+    assert log == ["login taishin"]
+    clock.t = NOW + timedelta(hours=6)
+    tracker.refresh()
+    assert log == ["login taishin", "logout taishin", "login taishin"]
+    clock.t = NOW + timedelta(hours=7)
+    tracker.refresh()
+    assert len(log) == 3  # 剛重新登入，不會每次同步都登入
+
+
+def test_failed_relogin_warns_and_retries_next_sync():
+    clock, log = Clock(NOW), []
+    tracker, created = _relogin_tracker(clock, log, fail_login=True, relogin_on_error=True)
+    created[0].expired = True
+    r = tracker.refresh()
+    assert any("taishin 重新登入失敗" in w for w in r.warnings)
+    assert tracker.sources == []
+    clock.t = NOW + timedelta(hours=1)
+    tracker.refresh()
+    assert log.count("login taishin 失敗") == 2  # 下次同步再試
+
+
+def test_broker_that_never_logged_in_is_not_retried():
+    """帳密錯誤的券商不能一直重試，避免被鎖。"""
+    clock, log = Clock(NOW), []
+
+    def login(name):
+        log.append(name)
+        raise AssertionError("不該重新登入")
+
+    tracker = Tracker(
+        _storage(), [FailingSource()], MockQuotes(clock=clock), clock=clock, login=login, relogin_on_error=True
+    )
+    tracker._logged_in_at = {}  # 模擬從沒登入成功
+    tracker.refresh()
+    assert log == []
+
+
+def test_relogin_settings_from_env(monkeypatch, tmp_path):
+    from mymoney.config import load_settings
+
+    monkeypatch.setenv("MYMONEY_RELOGIN_HOURS", "0")
+    monkeypatch.setenv("MYMONEY_RELOGIN_ON_ERROR", "false")
+    s = load_settings(env_file=None)
+    assert (s.relogin_hours, s.relogin_on_error) == (0, False)
+    tracker = Tracker.from_settings(Settings(db_path=tmp_path / "x.db", relogin_hours=0), Storage(":memory:"))
+    assert tracker.relogin_after is None and tracker.relogin_on_error
+    monkeypatch.delenv("MYMONEY_RELOGIN_HOURS")
+    monkeypatch.delenv("MYMONEY_RELOGIN_ON_ERROR")
+    s = load_settings(env_file=None)
+    assert (s.relogin_hours, s.relogin_on_error) == (6, True)
