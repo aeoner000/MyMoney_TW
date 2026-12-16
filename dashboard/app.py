@@ -17,7 +17,16 @@ import pandas as pd
 import streamlit as st
 
 from mymoney.config import ConfigError, Settings, load_settings
-from mymoney.ledger import MonthGain, YearGain, change_since_previous_day, rebate_for_month, weighted_gain
+from mymoney.ledger import (
+    LedgerError,
+    MonthGain,
+    Sale,
+    YearGain,
+    change_since_previous_day,
+    realized_by_trade,
+    rebate_for_month,
+    weighted_gain,
+)
 from mymoney.manual import make_cash_flow
 from mymoney.models import (
     AUTO_REBATE_PREFIX,
@@ -44,7 +53,7 @@ from mymoney.storage import Storage
 st.set_page_config(page_title="我的錢 MyMoney_TW", page_icon="💰", layout="wide", initial_sidebar_state="collapsed")
 
 BROKER_LABELS = {"taishin": "台新", "kgi": "凱基", "mock": "模擬", "other": "其他"}
-QUOTE_LABELS = {"twse": "證交所即時", "mock": "模擬報價"}
+QUOTE_LABELS = {"taishin": "台新即時（證交所備援）", "twse": "證交所即時", "mock": "模擬報價"}
 KIND_LABELS = {
     CashFlowKind.DEPOSIT: "投入本金",
     CashFlowKind.WITHDRAW: "提出本金",
@@ -309,8 +318,34 @@ def color_sign(v: object) -> str:
     return ""
 
 
+def color_text_sign(v: object) -> str:
+    """已格式化成文字的帶正負號數字（例如 "+15,333"）依正負上色。"""
+    if isinstance(v, str) and v[:1] in "+-" and v.strip("+-0.,"):
+        return f"color: {UP if v[0] == '+' else DOWN}"
+    return ""
+
+
 def html(body: str) -> None:
     st.markdown(body, unsafe_allow_html=True)
+
+
+def sales_of(trades: list[Trade]) -> dict[tuple[str, str], Sale]:
+    """每筆賣出的已實現損益；帳本不合理（超賣）時不顯示，錯誤由上方提示處理。"""
+    try:
+        return realized_by_trade(trades)
+    except LedgerError:
+        return {}
+
+
+def sale_line(sale: Sale | None) -> str:
+    """近期成交的賣出列：成交說明下方加一行已實現損益與報酬率。"""
+    if sale is None:
+        return ""
+    pct = "" if sale.pnl_pct is None else f" · {pct_text(sale.pnl_pct)}"
+    return (
+        f"<div class='mm-n {tone(sale.pnl)}' style='font-size:0.72rem;margin-top:1px'>"
+        f"已實現 {money(sale.pnl, sign=True)}{pct}</div>"
+    )
 
 
 def trade_source(t: Trade) -> str:
@@ -384,6 +419,7 @@ def trades_dialog() -> None:
     if not trades:
         st.info("還沒有成交紀錄。")
         return
+    sales = sales_of(trades)
     f1, f2, f3 = st.columns([1.3, 1.6, 2.2], vertical_alignment="bottom")
     sel_broker = f1.selectbox(
         "券商",
@@ -403,8 +439,10 @@ def trades_dialog() -> None:
     buy_amt = sum((t.gross_amount for t in filtered if t.side is Side.BUY), Decimal(0))
     sell_amt = sum((t.gross_amount for t in filtered if t.side is Side.SELL), Decimal(0))
     costs = sum((t.fee + t.tax for t in filtered), Decimal(0))
+    realized = sum((sales[k].pnl for t in filtered if (k := (t.broker, t.trade_id)) in sales), Decimal(0))
     st.caption(
         f"共 {len(filtered)} 筆 · 買進 {money(buy_amt)} · 賣出 {money(sell_amt)} · 手續費與交易稅 {money(costs)}"
+        f" · 已實現損益 {money(realized, sign=True)}"
     )
     if not privacy_notice() and filtered:
         df = pd.DataFrame(
@@ -419,13 +457,18 @@ def trades_dialog() -> None:
                     "手續費": float(t.fee),
                     "交易稅": float(t.tax),
                     "現金變動": float(t.cash_change),
+                    # 表格元件會把空值畫成 None，所以先轉成文字，買進列給空字串
+                    "已實現損益": f"{sale.pnl:+,.0f}" if (sale := sales.get((t.broker, t.trade_id))) else "",
+                    "報酬率%": f"{sale.pnl_pct:+.2f}" if sale and sale.pnl_pct is not None else "",
                     "來源": trade_source(t),
                 }
                 for t in filtered
             ]
         )
-        styled = df.style.map(lambda v: f"color: {UP if v == '買進' else DOWN}", subset=["買賣"]).map(
-            color_sign, subset=["現金變動"]
+        styled = (
+            df.style.map(lambda v: f"color: {UP if v == '買進' else DOWN}", subset=["買賣"])
+            .map(color_sign, subset=["現金變動"])
+            .map(color_text_sign, subset=["已實現損益", "報酬率%"])
         )
         st.dataframe(
             styled,
@@ -439,6 +482,10 @@ def trades_dialog() -> None:
                 "手續費": st.column_config.NumberColumn(format="localized"),
                 "交易稅": st.column_config.NumberColumn(format="localized"),
                 "現金變動": st.column_config.NumberColumn(format="%+,.0f"),
+                "已實現損益": st.column_config.TextColumn(
+                    help="賣出淨收入 − 平均持有成本（含買賣手續費與交易稅）；買進列空白"
+                ),
+                "報酬率%": st.column_config.TextColumn(help="已實現損益 ÷ 賣出部分的平均持有成本"),
                 "來源": st.column_config.TextColumn(help="估算：今日即時成交，費用依費率估；對帳單：券商實際費用"),
             },
         )
@@ -1035,7 +1082,9 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
         names = {p.symbol: p.name for p in s.positions}
         items = []
         if tab == FEED_TABS[0]:
-            for t in list(reversed(storage.list_trades()))[:FEED_LIMIT]:
+            trades = storage.list_trades()
+            sales = sales_of(trades)
+            for t in list(reversed(trades))[:FEED_LIMIT]:
                 buy = t.side is Side.BUY
                 items.append(
                     (
@@ -1045,6 +1094,7 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
                         f"{t.traded_at:%m/%d %H:%M} · {escape(broker_label(t.broker))} · @{t.price:,.2f} · "
                         f"{trade_source(t)}",
                         money(t.cash_change, sign=True),
+                        sale_line(sales.get((t.broker, t.trade_id))),
                     )
                 )
         else:
@@ -1056,6 +1106,7 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
                         escape(f.note or flow_type_label(f)),
                         f"{f.occurred_at:%Y/%m/%d}",
                         money(flow_amount(f), sign=True),
+                        "",
                     )
                 )
         if not items:
@@ -1064,10 +1115,10 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
         html(
             "".join(
                 f"<div class='mm-row'>{tag}<div style='flex:1;min-width:0'><div class='mm-row-main'>{title}</div>"
-                f"<div class='mm-row-sub mm-n'>{sub}</div></div>"
+                f"<div class='mm-row-sub mm-n'>{sub}</div>{extra}</div>"
                 f"<span class='mm-n' style='font-size:0.8rem'>{amt}</span>"
                 "</div>"
-                for tag, title, sub, amt in items
+                for tag, title, sub, amt, extra in items
             )
         )
 

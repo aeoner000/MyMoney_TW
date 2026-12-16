@@ -4,6 +4,11 @@ import json
 from datetime import date, datetime
 from decimal import Decimal
 
+import pytest
+
+from mymoney.models import Quote
+from mymoney.quotes import create_quote_source
+from mymoney.quotes.broker import BrokerQuotes
 from mymoney.quotes.twse import TwseMisQuotes, parse_response, pick_price
 
 NOW = datetime(2026, 12, 7, 14, 0)
@@ -52,6 +57,71 @@ def test_quote_time_never_later_than_local_clock():
 def test_pick_price_uses_previous_close_last():
     assert pick_price({"z": "-", "b": "", "y": "50.5"}) == Decimal("50.5")
     assert pick_price({"z": "-", "b": "-", "y": "-"}) is None
+
+
+def test_pick_price_prefers_best_bid_over_last_trade():
+    # 權證成交稀少：早上成交 1.35，現在買價只有 1.19（2026-12-16 實際情形，數值為示範用）
+    assert pick_price({"z": "1.3500", "b": "1.1900_1.1800_", "y": "1.2600"}) == Decimal("1.19")
+    assert pick_price({"z": "1.3500", "b": "-", "y": "1.2600"}) == Decimal("1.35")
+
+
+class FixedQuotes:
+    def __init__(self, name, prices=None, error=None):
+        self.name = name
+        self.prices = prices or {}
+        self.error = error
+        self.asked: list[list[str]] = []
+
+    def fetch_quotes(self, symbols):
+        self.asked.append(list(symbols))
+        if self.error:
+            raise self.error
+        return {s: Quote(s, Decimal(self.prices[s]), NOW) for s in symbols if s in self.prices}
+
+
+def test_broker_quotes_fill_missing_from_fallback():
+    broker = FixedQuotes("taishin", {"2480": "184.5"})
+    twse = FixedQuotes("twse", {"03254T": "1.19"})
+    src = BrokerQuotes("taishin", lambda name: broker if name == "taishin" else None, twse)
+    out = src.fetch_quotes(["2480", "03254T"])
+    assert {s: q.price for s, q in out.items()} == {"2480": Decimal("184.5"), "03254T": Decimal("1.19")}
+    assert twse.asked == [["03254T"]]  # 只向備援查券商查不到的
+    assert src.warnings == []
+
+
+def test_broker_quotes_failure_uses_fallback_with_warning():
+    twse = FixedQuotes("twse", {"2480": "184.5"})
+    src = BrokerQuotes("taishin", lambda _n: FixedQuotes("taishin", error=TimeoutError("逾時")), twse)
+    assert src.fetch_quotes(["2480"])["2480"].price == Decimal("184.5")
+    assert src.warnings == ["台新報價失敗，改用證交所：逾時"]
+    # 券商還沒登入：直接用備援，不提示
+    src = BrokerQuotes("taishin", lambda _n: None, twse)
+    assert "2480" in src.fetch_quotes(["2480"]) and src.warnings == []
+
+
+def test_broker_quotes_both_failing_raises():
+    src = BrokerQuotes(
+        "taishin",
+        lambda _n: FixedQuotes("taishin", error=TimeoutError("逾時")),
+        FixedQuotes("twse", error=ConnectionError("斷線")),
+    )
+    with pytest.raises(RuntimeError, match="台新：逾時；證交所：斷線"):
+        src.fetch_quotes(["2480"])
+    # 券商有拿到一部分、備援失敗：留下拿到的並提示
+    src = BrokerQuotes(
+        "taishin",
+        lambda _n: FixedQuotes("taishin", {"2480": "184.5"}),
+        FixedQuotes("twse", error=ConnectionError("斷線")),
+    )
+    assert set(src.fetch_quotes(["2480", "03254T"])) == {"2480"}
+    assert src.warnings == ["1 檔台新查不到，證交所報價也失敗：斷線"]
+
+
+def test_create_taishin_quote_source():
+    src = create_quote_source("taishin", lambda _n: None)
+    assert isinstance(src, BrokerQuotes) and src.fallback.name == "twse"
+    with pytest.raises(ValueError, match="taishin"):
+        create_quote_source("nope")
 
 
 def test_fetch_builds_tse_and_otc_codes_in_batches():

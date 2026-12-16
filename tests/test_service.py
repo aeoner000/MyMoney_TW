@@ -91,6 +91,28 @@ def test_quote_failure_keeps_last_quotes():
     assert all(p.market_price == Decimal("123") for p in r.snapshot.positions)
 
 
+def test_quote_source_warnings_are_shown():
+    clock = Clock(NOW)
+    quotes = FlakyQuotes()
+    quotes.warnings = ["台新報價失敗，改用證交所：逾時"]
+    r = Tracker(_storage(), [MockBroker(clock=clock)], quotes, clock=clock).refresh()
+    assert "台新報價失敗，改用證交所：逾時" in r.warnings
+
+
+def test_from_settings_taishin_quotes_use_current_login(tmp_path):
+    from mymoney.quotes.broker import BrokerQuotes
+
+    settings = Settings(db_path=tmp_path / "x.db", brokers=("mock",), quote_source="taishin")
+    tracker = Tracker.from_settings(settings, Storage(settings.db_path))
+    assert isinstance(tracker.quote_source, BrokerQuotes)
+    assert tracker.close_source is not None
+    assert tracker.quote_source._find_broker("mock") is tracker.sources[0]
+    assert tracker.quote_source._find_broker("taishin") is None
+    renewed = MockBroker()
+    tracker.sources = [renewed]  # 重新登入後換成新的連線
+    assert tracker.quote_source._find_broker("mock") is renewed
+
+
 def test_ledger_error_is_reported_not_raised():
     st = _storage()
     st.add_trades(

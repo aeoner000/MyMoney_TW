@@ -13,6 +13,7 @@ from mymoney.brokers.taishin import (
     fill_row,
     holdings_from_inventories,
     pick_account,
+    quote_from_realtime,
     unwrap,
 )
 from mymoney.config import TaishinSettings
@@ -152,6 +153,83 @@ def test_broker_flow_with_throttle():
     assert broker.fetch_new_trades() == []  # 15 秒內不重查
     assert [t.quantity for t in broker.fetch_new_trades()] == [1000]
     assert broker.fetch_holdings() == {"2330": 1000}
+
+
+def quote_json(symbol="03254T", bid=1.19, last=1.35, prev=1.26):
+    """欄位結構取自 2026-12-16 正式環境的富果即時報價回應，數值為示範用。"""
+    return {
+        "symbol": symbol,
+        "name": "示範權證",
+        "lastPrice": last,
+        "previousClose": prev,
+        "referencePrice": prev,
+        "lastUpdated": 1797393818798233,
+        "bids": [{"price": bid, "size": 499}] if bid is not None else [],
+        "asks": [],
+    }
+
+
+def test_quote_from_realtime_prefers_best_bid():
+    late = datetime(2027, 12, 31)
+    q = quote_from_realtime(quote_json(), late)
+    assert (q.symbol, q.price, q.name) == ("03254T", Decimal("1.19"), "示範權證")
+    assert q.quoted_at == datetime.fromtimestamp(1797393818798233 / 1_000_000)
+    assert quote_from_realtime(quote_json(bid=None), late).price == Decimal("1.35")  # 沒有買價用最後成交價
+    assert quote_from_realtime(quote_json(bid=None, last=None), late).price == Decimal("1.26")  # 再沒有用昨收
+    assert quote_from_realtime(quote_json(bid=None, last=0, prev=None), late) is None
+    assert quote_from_realtime(quote_json(), NOW).quoted_at == NOW  # 不晚於本機時間
+    assert quote_from_realtime(None, NOW) is None
+
+
+class RealtimeSdk(FakeSdk):
+    def __init__(self):
+        super().__init__()
+        self.tokens = 0
+
+    def init_realtime(self, account):
+        self.tokens += 1
+        options = {"base_url": "https://example.test/marketdata/v1.0", "bearer_token": f"t{self.tokens}"}
+        self.marketdata = SimpleNamespace(rest_client=SimpleNamespace(options=options))
+
+
+def test_broker_fetch_quotes_refreshes_expired_token_and_skips_unknown():
+    import urllib.error
+
+    fake = RealtimeSdk()
+    calls = []
+
+    def http_json(url, token):
+        calls.append((url, token))
+        symbol = url.rsplit("/", 1)[-1]
+        if symbol == "9999":
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+        if token == "t1":
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
+        return quote_json(symbol, bid=10)
+
+    broker = TaishinBroker(
+        SETTINGS, FeeSchedule(), sdk_loader=lambda: SimpleNamespace(TaishinSDK=lambda: fake), http_json=http_json
+    )
+    out = broker.fetch_quotes(["2480", " 9999 ", ""])
+    assert {s: q.price for s, q in out.items()} == {"2480": Decimal("10")}
+    assert calls[0] == ("https://example.test/marketdata/v1.0/stock/intraday/quote/2480", "t1")
+    assert fake.tokens == 2  # 401 之後重新取得一次權杖
+
+
+def test_broker_fetch_quotes_error_hides_token():
+    import urllib.error
+
+    fake = RealtimeSdk()
+
+    def http_json(url, token):
+        raise urllib.error.HTTPError(url, 500, "Server Error", None, None)
+
+    broker = TaishinBroker(
+        SETTINGS, FeeSchedule(), sdk_loader=lambda: SimpleNamespace(TaishinSDK=lambda: fake), http_json=http_json
+    )
+    with pytest.raises(TaishinApiError, match="HTTP 500") as e:
+        broker.fetch_quotes(["2480"])
+    assert "t1" not in str(e.value)
 
 
 def test_missing_settings_listed():

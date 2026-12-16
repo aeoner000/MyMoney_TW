@@ -58,32 +58,10 @@ def build_snapshot(
     dividends = sum((f.amount for f in flows if f.kind is CashFlowKind.DIVIDEND), Decimal(0))
     rebates = sum((f.amount for f in flows if f.kind is CashFlowKind.FEE_REBATE), Decimal(0))
     prestart = sum((f.amount for f in flows if f.kind is CashFlowKind.PRESTART_GAIN), Decimal(0))
-    realized = Decimal(0)
-    holdings: dict[str, _Holding] = {}
-
-    ordered = sorted(
-        (t for t in trades if t.traded_at <= as_of),
-        key=lambda t: (t.traded_at, t.side is Side.SELL, t.broker, t.trade_id),
-    )
-    for t in ordered:
-        if t.quantity <= 0:
-            raise LedgerError(f"成交股數必須為正數：{t.broker}/{t.trade_id}")
-        cash += t.cash_change
-        h = holdings.setdefault(t.symbol, _Holding())
-        if t.side is Side.BUY:
-            h.quantity += t.quantity
-            h.total_cost += t.gross_amount + t.fee + t.tax
-            continue
-        if t.quantity > h.quantity:
-            raise LedgerError(
-                f"{t.symbol} 在 {t.traded_at:%Y-%m-%d %H:%M} 賣出 {t.quantity} 股，"
-                f"但帳上只有 {h.quantity} 股（{t.broker}/{t.trade_id}）。"
-                "如果是開始記帳前就持有的股票，請到「對帳」分頁從券商庫存匯入期初持股，或用「手動新增成交」補上。"
-            )
-        cost_out = h.total_cost * t.quantity / h.quantity
-        realized += t.cash_change - cost_out
-        h.quantity -= t.quantity
-        h.total_cost = Decimal(0) if h.quantity == 0 else h.total_cost - cost_out
+    kept = [t for t in trades if t.traded_at <= as_of]
+    cash += sum((t.cash_change for t in kept), Decimal(0))
+    holdings, sales = _replay(kept)
+    realized = sum((s.pnl for s in sales.values()), Decimal(0))
 
     positions = tuple(
         _position(symbol, h, quotes.get(symbol), as_of) for symbol, h in sorted(holdings.items()) if h.quantity > 0
@@ -99,6 +77,49 @@ def build_snapshot(
         rebate_receivable=rebate_receivable,
         prestart_gain=prestart,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Sale:
+    """一筆賣出的已實現損益（平均成本法；已扣買進與賣出的手續費、交易稅）。"""
+
+    cost: Decimal  # 賣出部分的持有成本（含買進手續費）
+    pnl: Decimal  # 賣出淨收入 − 持有成本
+
+    @property
+    def pnl_pct(self) -> Decimal | None:
+        return self.pnl / self.cost * 100 if self.cost else None
+
+
+def _replay(trades: Iterable[Trade]) -> tuple[dict[str, _Holding], dict[tuple[str, str], Sale]]:
+    """依時間重算持股，回傳（各股持有狀態, 每筆賣出的損益 {(券商, 成交序號): Sale}）。"""
+    holdings: dict[str, _Holding] = {}
+    sales: dict[tuple[str, str], Sale] = {}
+    ordered = sorted(trades, key=lambda t: (t.traded_at, t.side is Side.SELL, t.broker, t.trade_id))
+    for t in ordered:
+        if t.quantity <= 0:
+            raise LedgerError(f"成交股數必須為正數：{t.broker}/{t.trade_id}")
+        h = holdings.setdefault(t.symbol, _Holding())
+        if t.side is Side.BUY:
+            h.quantity += t.quantity
+            h.total_cost += t.gross_amount + t.fee + t.tax
+            continue
+        if t.quantity > h.quantity:
+            raise LedgerError(
+                f"{t.symbol} 在 {t.traded_at:%Y-%m-%d %H:%M} 賣出 {t.quantity} 股，"
+                f"但帳上只有 {h.quantity} 股（{t.broker}/{t.trade_id}）。"
+                "如果是開始記帳前就持有的股票，請到「對帳」分頁從券商庫存匯入期初持股，或用「手動新增成交」補上。"
+            )
+        cost_out = h.total_cost * t.quantity / h.quantity
+        sales[(t.broker, t.trade_id)] = Sale(cost_out, t.cash_change - cost_out)
+        h.quantity -= t.quantity
+        h.total_cost = Decimal(0) if h.quantity == 0 else h.total_cost - cost_out
+    return holdings, sales
+
+
+def realized_by_trade(trades: Iterable[Trade]) -> dict[tuple[str, str], Sale]:
+    """每筆賣出的已實現損益，算法與 build_snapshot 的已實現損益相同（各筆加總＝已實現損益）。"""
+    return _replay(trades)[1]
 
 
 def _position(symbol: str, h: _Holding, quote: Quote | None, as_of: datetime) -> Position:

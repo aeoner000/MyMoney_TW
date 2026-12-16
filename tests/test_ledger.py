@@ -16,6 +16,7 @@ from mymoney.ledger import (
     monthly_gains,
     period_gain,
     prestart_gain_amount,
+    realized_by_trade,
     rebate_for_month,
     weighted_gain,
     yearly_gains,
@@ -55,6 +56,25 @@ def test_partial_sell_realizes_pnl_on_average_cost():
     assert s.positions[0].quantity == 1000
     assert s.positions[0].avg_cost == D("150")
     assert s.cash == D("1000000") - 100000 - 200000 + D("179450")
+
+
+def test_realized_by_trade_per_sale_adds_up_to_snapshot():
+    trades = [
+        trade("1", Side.BUY, 1000, "100", minute=1),
+        trade("2", Side.BUY, 1000, "200", minute=2),
+        trade("3", Side.SELL, 1000, "180", fee="10", tax="540", minute=3),
+        trade("4", Side.SELL, 500, "120", minute=4),
+        trade("5", Side.BUY, 100, "50", minute=5, symbol="2317"),
+    ]
+    sales = realized_by_trade(trades)
+    assert set(sales) == {("test", "3"), ("test", "4")}  # 只有賣出才有
+    assert (sales[("test", "3")].cost, sales[("test", "3")].pnl) == (D("150000"), D("29450"))
+    assert sales[("test", "4")].pnl == D("-15000")  # 120×500 − 150×500
+    assert sales[("test", "4")].pnl_pct == D("-20")
+    total = sum((s.pnl for s in sales.values()), D(0))
+    assert total == build_snapshot(DEPOSIT, trades, {}, AT).realized_pnl
+    with pytest.raises(LedgerError):
+        realized_by_trade([trade("9", Side.SELL, 1, "1")])
 
 
 def test_sell_all_then_rebuy_starts_fresh_cost():

@@ -1,6 +1,6 @@
 # 交接文件
 
-> 更新日期：2026-12-14｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
+> 更新日期：2026-12-16｜用途：換人或換 AI 助手接手時，先看這份就知道目前進度、這台電腦的環境與踩雷注意事項、Git 狀態與建議下一步。
 > 這不是規格。系統規格、計算規則與券商欄位對照以 [README](README.md)、[設計說明](docs/DESIGN.md)、[安裝與使用](docs/SETUP.md) 為準。
 
 ## 一、接手先讀什麼
@@ -11,15 +11,15 @@
 
 ## 二、目前進度與狀態（2026-12-09）
 - **核心定位**：只讀不下單的台股帳務與本金即時儀表板（Streamlit + SQLite）。金額一律使用 `Decimal`，快照不使用未來資料，券商只呼叫登入、查成交、查庫存、查對帳單、取報價與登出。
-- **測試與品質檢查**：`pytest -q` 156 項測試（2026-12-15）全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
+- **測試與品質檢查**：`pytest -q` 167 項測試（2026-12-16）全數通過，`ruff check .` 與 `ruff format --check .` 皆通過。
 - **已完成項目**：
   - **帳本與手續費計算（Implemented）**：平均成本法、已實現／未實現損益、現金股利、`as_of` 時間截斷；支援日扣／月退手續費折讓、最低手續費（整股 20 元／零股 1 元）、ETF／債券 ETF／手動當沖稅率；支援開始記帳前已付但隔月才退的 `prestart_fees` 計算。
   - **SQLite 儲存（Implemented）**：目前 schema 版本為 `v6`（`trades`、`cash_flows`、`equity_history`（含來源 `live`／`close_est`）、`sync_state`、`prestart_fees`、`history_events`、`app_state`），以 `(broker, trade_id)` 防止重複記帳，支援 `daily_equity` 與依年度篩選 `equity_years`。
-  - **報價來源（Verified，2026-12-07）**：證交所公開即時報價（`mis.twse.com.tw`，上市／上櫃／ETF 實測可取價，更新間隔下限 5 秒）。
+  - **報價來源（2026-12-16 改成台新優先）**：2026-12-16 手機畫面出現「報價更新失敗：The read operation timed out」，實測證交所報價網站盤中回應 0～20 秒（程式上限 10 秒）。改成 `MYMONEY_QUOTES=taishin`：借用登入中的台新連線查即時報價，查不到的改用證交所；兩邊都改成**最佳買價優先**（使用者確認）。盤中正式帳號實測 3 檔約 0.15 秒、價格與證交所買價一致（Implemented，儀表板長時間運作待觀察）。凱基報價的權證是前一天資料，不採用。細節見 [設計說明第 7 節](docs/DESIGN.md#7-報價來源)。
   - **台新 `taishin_sdk 1.0.2`（Implemented）**：2026-12-07 正式環境登入、查今日成交、查庫存、對帳單回補（近 60 天 70 筆成交，序號不重複）及期初持股自動匯入（於資料庫複本實測，對帳差異歸零）。
   - **凱基 `kgisuperpy 2.1.4`（Implemented）**：2026-12-07 正式環境登入（CA 憑證驗證通過）、`set_Account` 選取證券帳號、查今日成交、查庫存（目前無持股）、對帳單回補（近 60 天 44 筆成交）；期初持股匯入尚未實作。
   - **Streamlit 儀表板與 CLI（Implemented）**：一頁式深色畫面（視窗高 560 以上不捲動，各區塊依視窗高度伸縮、內容多時在區塊內捲動）：主數字列（總價值、今日損益、總損益、剩餘資金、持股市值與持股投入成本、本金）、總價值走勢（1M／3M／今年／全部／自訂）、持股、損益卡（各年度／各月份／報酬拆解）、近期成交與本金、帳戶與對帳（「排程」按鈕可改每日同步的星期與時間）；寬度 640 以下改成手機一頁式（上方固定總價值、今日損益、總損益，底部分頁切換總覽／走勢／持股／損益／紀錄）；提供 `scripts/check_connection.py`（預設遮蔽個資）、`scripts/sync_once.py`（適合排程）與 `scripts/import_history.py`（記帳前歷年明細）。
-  - **背景同步（Implemented，2026-12-14）**：原本要等券商與報價查完才畫下方內容（實測第一次至少 85 秒，期間整頁空白）；改成先用資料庫畫出來、同步在背景跑、完成後自動更新（`Tracker.start_sync()`／`view()`，見 [設計說明](docs/DESIGN.md)）。查 `mis.twse.com.tw` 網址偶爾要 11 秒，是同步慢的原因之一，尚未處理。
+  - **背景同步（Implemented，2026-12-14）**：原本要等券商與報價查完才畫下方內容（實測第一次至少 85 秒，期間整頁空白）；改成先用資料庫畫出來、同步在背景跑、完成後自動更新（`Tracker.start_sync()`／`view()`，見 [設計說明](docs/DESIGN.md)）。查 `mis.twse.com.tw` 網址偶爾要 11 秒，2026-12-16 查出主因是這台電腦的 DNS（見第三節）。
   - **收盤補值（Implemented，2026-12-08）**：沒開程式、或只在盤中開過的交易日，同步時用證交所／櫃買中心「個股日成交資訊」的收盤價補一筆 13:30 的估計值（`quotes/history.py`，實測上市、上櫃皆可取價）；處理進度記在 `app_state`。實際資料庫目前沒有缺口。
   - **Windows 工作排程（2026-12-08 已在這台電腦建立）**：`scripts/schedule.ps1` 建立 `MyMoney_TW Sync`（平日 14:00 跑 `sync_once.py`，錯過就開機後補跑，摘要在 `log/sync_once.log`）與 `MyMoney_TW Dashboard`（登入時背景啟動儀表板，固定 8501 埠）；透過 `scripts/run_hidden.vbs` 不跳出視窗。已手動觸發兩者成功；`-StopDashboard` 可關掉背景儀表板。2026-12-09 起同步時間可在儀表板「排程」修改（`mymoney/scheduler.py`，只改觸發時間與啟用狀態），重跑 `schedule.ps1` 會保留已設定的時間；這台電腦正式的同步工作目前仍是平日 14:00。
   - **記帳前歷年明細（Implemented，2026-12-08 已匯入實際資料庫）**：由 2021～2026 銀行交割戶明細與券商已實現損益整理成 `data/history_events.csv`（788 筆，不進 Git），歷年本金 990,758（依使用者提供的銀行實核清單）、記帳前累計損益 237,365；匯入前的資料庫備份在 `data/mymoney-before-history-*.db`；升級到 v6 前的備份在 `data/mymoney-before-v6-*.db`。記帳前走勢以成本計。
@@ -34,6 +34,8 @@
   - Windows 上直接讀取系統憑證區安裝的凱基 CA 憑證（本機憑證有效期限至 **2027-01-01**）與 64 位元 ATL 憑證元件，不需在 `.env` 填 `.pfx`。
   - 若正式環境登入在 `[Login2][CheckCAInfo]` 發生 `access violation`，通常是 `careg.bat` 註冊了舊版（2.5.12）元件所致；以系統管理員身分執行 `regsvr32 "C:\Program Files\Common Files\KGICGCAPIATL2x64.dll"` 即可修復（見 [docs/SETUP.md](docs/SETUP.md) 第 5.2 節）。
   - 測試主機 `itradetest.kgi.com.tw` 夜間常不開放（錯誤碼 `12029`），檢查連線可直接測正式環境（程式只查詢不下單）。
+- **DNS 每次多等約 7 秒（2026-12-16 發現）**：網路卡優先順序最高的是 Radmin VPN，它的 DNS `140.122.65.9` 只服務校內、對外查詢一律拒絕，Windows 被拒後才改問 `8.8.8.8`。所有連網程式在網址位址快取過期時都會卡 7～11 秒（證交所報價、台新報價、EvoQuant 抓資料都受影響）。修法：Radmin VPN 網路卡的 DNS 拿掉或改成 `8.8.8.8`，要系統管理員權限，**是否已改請先用 `Resolve-DnsName mis.twse.com.tw -DnsOnly -QuickTimeout` 確認**（正常 1 秒內）。
+- **台新報價與 `fugle_marketdata` 版本**：taishin_sdk 1.0.2 的 `marketdata.rest_client.stock` 和裝好的新版 `fugle_marketdata` 不相容，程式改成自己查富果網址（見 `brokers/taishin.py` 開頭說明）；之後升級 taishin_sdk 時要重測報價。
 - **改了程式要重啟背景儀表板**：儀表板用 `st.cache_resource` 快取 `Tracker`，只重新整理網頁會沿用舊程式；在工作排程器對 `MyMoney_TW Dashboard` 先結束、關掉佔用 8501 的 python，再按「執行」。
 - **畫面驗證方式**：用 `uv run --no-project --with playwright python -I 腳本` 搭配 `channel="msedge"`（用本機 Edge，不另外下載瀏覽器），另開一份模擬資料的儀表板（`MYMONEY_BROKERS=mock`、`MYMONEY_QUOTES=mock`、暫存資料庫、8502 埠）截圖；Edge 命令列 `--screenshot` 在窄寬度時視窗最小寬度不對，不準。
 - **手機連線**：這台電腦已安裝 Tailscale；防火牆允許規則是否已加、實體手機連線都還沒確認（步驟見 [安裝與使用 7.3](docs/SETUP.md#73-用手機看tailscale)）。

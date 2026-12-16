@@ -1,7 +1,7 @@
 """證交所「基本市況報導」公開即時報價（上市、上櫃皆可，免帳號）。
 
 網址：https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_2330.tw|otc_6488.tw&json=1&delay=0
-使用欄位：c 代號、n 名稱、z 最新成交價（尚無成交時為 "-"）、b 五檔買價、y 昨收、d 日期、t 時間。
+使用欄位：c 代號、n 名稱、b 五檔買價、z 最新成交價（尚無成交時為 "-"）、y 昨收、d 日期、t 時間。
 這是公開網頁服務，不是正式 API：請求太頻繁會被暫時封鎖，更新間隔請維持 5 秒以上。
 """
 
@@ -40,9 +40,13 @@ def _price(text: Any) -> Decimal | None:
 
 
 def pick_price(item: dict[str, Any]) -> Decimal | None:
-    """最新成交價；開盤前或冷門股沒有成交時，依序改用最佳買價、昨收。"""
+    """最佳買價（市值用賣得掉的價格估）；沒有買價時依序改用最新成交價、昨收。
+
+    2026-12-16 實測：盤中 `z` 常常是 "-"（連成交 715 張的 2480 也是），原本「成交價優先」實際上
+    大多顯示最佳買價；權證成交稀少時，最後成交價可能比現在的買價高很多。
+    """
     best_bid = str(item.get("b") or "").split("_")[0]
-    for candidate in (item.get("z"), best_bid, item.get("y")):
+    for candidate in (best_bid, item.get("z"), item.get("y")):
         p = _price(candidate)
         if p is not None:
             return p

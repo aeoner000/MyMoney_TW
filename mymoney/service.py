@@ -211,21 +211,29 @@ class Tracker:
             return create_trade_source(name, settings, storage.list_trades(broker=name))
 
         sources, warnings = ([], []) if lazy else connect()
-        return cls(
+        created: list[Tracker] = []
+
+        def find_broker(name: str) -> TradeSource | None:
+            # 每次查報價時才找：重新登入後 sources 會換成新的連線
+            return next((s for s in created[0].sources if s.name == name), None) if created else None
+
+        tracker = cls(
             storage,
             sources,
-            create_quote_source(settings.quote_source),
+            create_quote_source(settings.quote_source, find_broker),
             settings.snapshot_seconds,
             startup_warnings=warnings,
             fees_for=settings.fees_for,
             sync_seconds=settings.sync_seconds,
             auto_opening=True,
-            close_source=TwHistoryCloses() if settings.quote_source == "twse" else None,
+            close_source=TwHistoryCloses() if settings.quote_source in ("taishin", "twse") else None,
             connect=connect if lazy else None,
             login=login,
             relogin_after=timedelta(hours=settings.relogin_hours) if settings.relogin_hours else None,
             relogin_on_error=settings.relogin_on_error,
         )
+        created.append(tracker)
+        return tracker
 
     def sync_due(self, now: datetime) -> bool:
         if self._last_attempt is None or self.sync_seconds <= 0:
@@ -366,6 +374,7 @@ class Tracker:
             except Exception as e:  # noqa: BLE001
                 fresh = {}
                 result.warnings.append(f"報價更新失敗，暫用上次報價：{e}")
+            result.warnings += getattr(self.quote_source, "warnings", [])
             self._quotes = {**self._quotes, **fresh}  # 換成新的 dict：畫面可能同時在讀
             result.stale_quotes = tuple(s for s in held if s not in fresh and s in self._quotes)
 

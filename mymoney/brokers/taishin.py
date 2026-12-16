@@ -6,6 +6,11 @@
   `TaishinSDK().login(personal_id, pass, cert_path, cert_pass=None)` 回傳帳號清單；
   `sdk.stock.get_filled_detail(account, symbol=None)` 今日成交明細；
   `sdk.accounting.inventories(account)` 庫存。
+- 即時報價（2026-12-16 正式環境實測）：`sdk.init_realtime(account)` 取得富果行情權限後，
+  `sdk.marketdata.rest_client.options` 有 `base_url`（含 `/v1.0`）與 `bearer_token`；
+  查 `{base_url}/stock/intraday/quote/{代號}`，欄位 `bids[0].price` 最佳買價、`lastPrice` 最後成交價、
+  `previousClose` 昨收、`lastUpdated`（微秒）。不用 SDK 的 `rest_client.stock`：它和新版
+  `fugle_marketdata` 不相容（網址重複版本號會直接報錯），而且查詢沒有等待上限。
 
 本系統只呼叫上面這些查詢；SDK 裡的下單、改單函式一律不得使用。
 新版 SDK 沒有模擬環境，登入的就是正式帳號（只查詢，不影響帳戶）。
@@ -19,17 +24,23 @@
 from __future__ import annotations
 
 import importlib
+import json
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from datetime import time as dtime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from mymoney.config import TaishinSettings
 from mymoney.fees import FeeSchedule, estimate_costs
-from mymoney.models import BrokerPosition, Side, Trade
+from mymoney.models import BrokerPosition, Quote, Side, Trade
+
+QUOTE_TIMEOUT = 10  # 秒：單檔即時報價最多等多久
 
 CASH_ORDER_TYPES = {"0", "Stock", "stock", "OrderType.Stock"}  # 現股；融資券、現賣不在範圍
 
@@ -254,6 +265,54 @@ def pick_account(accounts: list[Any], wanted: str) -> Any:
     raise TaishinApiError(f"有 {len(stock_accounts)} 個證券帳號，請在 .env 設定 TAISHIN_ACCOUNT 指定一個")
 
 
+def _positive(v: Any) -> Decimal | None:
+    try:
+        p = Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+    return p if p.is_finite() and p > 0 else None
+
+
+def quote_from_realtime(data: Any, now: datetime) -> Quote | None:
+    """富果即時報價 → Quote。價格依序：最佳買價 → 最後成交價 → 昨收（市值用賣得掉的價格估）。"""
+    if not isinstance(data, dict):
+        return None
+    symbol = _text(data.get("symbol"))
+    bids = data.get("bids") or []
+    best_bid = bids[0].get("price") if bids and isinstance(bids[0], dict) else None
+    price = next(
+        (p for v in (best_bid, data.get("lastPrice"), data.get("previousClose")) if (p := _positive(v))),
+        None,
+    )
+    if not symbol or price is None:
+        return None
+    quoted_at = now
+    updated = data.get("lastUpdated")
+    if isinstance(updated, int | float) and updated > 0:
+        try:
+            quoted_at = min(datetime.fromtimestamp(updated / 1_000_000), now)  # 微秒；不晚於本機時間
+        except (OverflowError, OSError, ValueError):
+            quoted_at = now
+    return Quote(symbol, price, quoted_at, _text(data.get("name")))
+
+
+def realtime_endpoint(sdk: Any, account: Any) -> tuple[str, str]:
+    """取得富果行情的網址與權杖（init_realtime 之後才有）。"""
+    sdk.init_realtime(account)
+    options = getattr(getattr(getattr(sdk, "marketdata", None), "rest_client", None), "options", None) or {}
+    base, token = str(options.get("base_url") or ""), str(options.get("bearer_token") or "")
+    if not base.startswith("https://") or not token:
+        raise TaishinApiError("台新行情權限取得失敗（init_realtime 沒有回傳網址或權杖）")
+    return base.rstrip("/"), token
+
+
+def _http_json(url: str, token: str, timeout: float = QUOTE_TIMEOUT) -> Any:
+    # 網址由 SDK 提供且已檢查是 https；權杖只放在標頭，不寫進錯誤訊息
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})  # noqa: S310
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _load_sdk() -> Any:
     try:
         return importlib.import_module("taishin_sdk")
@@ -273,7 +332,10 @@ class TaishinBroker:
         sdk_loader: Callable[[], Any] = _load_sdk,
         clock: Callable[[], datetime] = datetime.now,
         monotonic: Callable[[], float] = time.monotonic,
+        http_json: Callable[[str, str], Any] = _http_json,
     ) -> None:
+        self._http_json = http_json
+        self._realtime: tuple[str, str] | None = None  # 行情網址與權杖；第一次查報價時才取得
         missing = [
             n
             for n, v in (
@@ -332,3 +394,28 @@ class TaishinBroker:
 
     def fetch_holdings(self) -> dict[str, int] | None:
         return holdings_from_inventories(unwrap(self.sdk.accounting.inventories(self.account)))
+
+    def fetch_quotes(self, symbols: Iterable[str]) -> dict[str, Quote]:
+        """即時報價（只查，不訂閱）；查無此檔的不放進結果，其他錯誤拋出例外。"""
+        out: dict[str, Quote] = {}
+        for symbol in sorted({s.strip() for s in symbols if s.strip()}):
+            quote = quote_from_realtime(self._quote_json(symbol), self._clock())
+            if quote is not None:
+                out[symbol] = quote
+        return out
+
+    def _quote_json(self, symbol: str) -> Any:
+        for attempt in range(2):
+            if self._realtime is None:
+                self._realtime = realtime_endpoint(self.sdk, self.account)
+            base, token = self._realtime
+            try:
+                return self._http_json(f"{base}/stock/intraday/quote/{urllib.parse.quote(symbol)}", token)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return None
+                if e.code in (401, 403) and attempt == 0:
+                    self._realtime = None  # 權杖過期：重新取得一次再查
+                    continue
+                raise TaishinApiError(f"台新報價查詢失敗（HTTP {e.code}）") from None
+        return None

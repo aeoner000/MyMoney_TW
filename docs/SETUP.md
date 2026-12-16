@@ -29,7 +29,7 @@ uv run streamlit run dashboard/app.py
 |---|---|---|
 | `MYMONEY_DB_PATH` | `data/mymoney.db` | 資料庫檔案位置；備份就是複製這個檔 |
 | `MYMONEY_BROKERS` | `mock` | 成交來源，逗號分隔：`taishin`、`kgi`、`mock`；**留空 = 只用手動輸入** |
-| `MYMONEY_QUOTES` | `mock` | 報價來源：`twse`（真實）或 `mock`（模擬） |
+| `MYMONEY_QUOTES` | `mock` | 報價來源：`taishin`（台新即時報價，需 `MYMONEY_BROKERS` 含 `taishin`；台新沒登入或查不到時自動改用證交所）、`twse`（證交所公開報價，免帳號但常要等 10 秒以上）或 `mock`（模擬）。市值一律用最佳買價，沒有買價才用最後成交價、昨收 |
 | `MYMONEY_FEE_DISCOUNT` | `1` | 預設手續費折扣（手動輸入選「其他」券商時用），6 折填 `0.6` |
 | `KGI_FEE_DISCOUNT`／`TAISHIN_FEE_DISCOUNT` | 同上 | 各券商折扣，3 折填 `0.3`（見第 6.1 節） |
 | `KGI_FEE_REBATE`／`TAISHIN_FEE_REBATE` | `daily` | `daily` 日扣；`monthly` 月退（隔月自動退回 1 − 折扣） |
@@ -122,7 +122,7 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
 （台新 `taishin_sdk` 1.0.2、凱基 `kgisuperpy` 2.1.4），你只需要準備憑證並在 `.env` 填帳密。
 本系統只呼叫登入與查詢，**不會下單**。
 
-> `.env` 已預先建立好：`MYMONEY_BROKERS=taishin,kgi`、`MYMONEY_QUOTES=twse`，只差帳密欄位。
+> `.env` 已預先建立好：`MYMONEY_BROKERS=taishin,kgi`、`MYMONEY_QUOTES=taishin`（2026-12-16 由 `twse` 改成台新報價），只差帳密欄位。
 > 帳密請自己用記事本填，不要貼到聊天或任何網站上。
 
 **兩家帳密相同時，可以只存一份在 Windows 認證管理員**，不寫進 `.env`：
@@ -330,8 +330,10 @@ powershell -ExecutionPolicy Bypass -File scripts\schedule.ps1 -StopDashboard   #
 | 「剩餘資金是負數」 | 投入本金少記，或成交重複輸入。檢查「本金異動」與「成交紀錄」 |
 | 「查詢對帳單失敗，…下次同步再補」 | 券商暫時查不到；稍後按「立即更新」重試，資料不會遺失 |
 | 「帳本計算失敗：…賣出…股，但帳上只有…股」 | 賣出了開始記帳前就有的股票。期初持股應會自動匯入；若該券商已有期初持股，請刪除後重新同步讓它重新匯入 |
-| 「取不到報價，暫以成本計算市值」 | 代號打錯、該股暫停交易，或證交所服務暫時擋下過於頻繁的請求；把更新間隔調長 |
-| 「報價更新失敗，暫用上次報價」 | 網路中斷；恢復後自動更新 |
+| 「取不到報價，暫以成本計算市值」 | 代號打錯、該股暫停交易，或報價服務暫時擋下過於頻繁的請求；把更新間隔調長 |
+| 「報價更新失敗，暫用上次報價」 | 網路中斷，或報價網站太慢（證交所報價常要 10 秒以上）；恢復後自動更新。常常出現時：改用 `MYMONEY_QUOTES=taishin`，並檢查 DNS（下一列） |
+| 「台新報價失敗，改用證交所：…」 | 台新報價這次查不到，已改用證交所補上，市值照常更新；偶爾出現不用處理 |
+| 同步或報價常常剛好慢 7～11 秒 | 電腦查網址位址（DNS）卡住。2026-12-16 實測：優先順序最高的 Radmin VPN 網路卡設了只服務校內的 DNS（`140.122.65.9`），每次被拒絕後才改問 `8.8.8.8`，多等約 7 秒。把那張網路卡的 DNS 拿掉或改成 `8.8.8.8`（要系統管理員權限）；用 `Resolve-DnsName mis.twse.com.tw -DnsOnly -QuickTimeout` 量，正常應在 1 秒內 |
 | 「kgi 無法啟用」／「taishin 無法啟用」 | 訊息會寫原因：`.env` 缺帳密、憑證問題；先跑第 5.3 節的連線檢查 |
 | 對帳差 1000 倍 | 券商欄位單位和假設不同，見 [待實測確認](DESIGN.md#待實測確認) |
 | 埠 8501 被占用 | `uv run streamlit run dashboard/app.py --server.port 8502` |

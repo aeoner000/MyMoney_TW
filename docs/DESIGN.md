@@ -7,9 +7,10 @@
 
 ```
 成交來源（brokers/）                 報價來源（quotes/）
- 台新 今日成交明細 ──┐                證交所公開報價 twse ─┐
- 凱基 ExecReport ────┼─ fetch_new_trades()               ├─ fetch_quotes()
- 模擬 mock ──────────┘                模擬 mock ──────────┘
+ 台新 今日成交明細 ──┐                台新即時報價 taishin（借用登入中的台新連線，
+ 凱基 ExecReport ────┼─ fetch_new_trades()   查不到的改用證交所）─┐
+ 模擬 mock ──────────┘                證交所公開報價 twse ────────┼─ fetch_quotes()
+                                      模擬 mock ──────────────────┘
                      │                         │
                      ▼                         ▼
               service.Tracker.refresh(force)
@@ -65,7 +66,7 @@
 | 剩餘資金 | 投入 − 提出 + 現金股利 + 已收退佣 − 每筆買進（價金 + 手續費）+ 每筆賣出（價金 − 手續費 − 證交稅） |
 | 手續費折讓（月退） | 每月記錄的手續費合計 ×（1 − 折扣），元以下捨去。未到退回日：算「待退手續費折讓」，加進本金價值、不加進剩餘資金；到退回日：自動記成本金異動（編號 `auto-rebate-券商-YYYY-MM`）轉入剩餘資金。成交增刪時重算。開始記帳前已付、但退回日晚於第一筆本金的月份（例如 12/7 開始記帳時的 11 月與 12/1～12/6），手續費從對帳單查得（`prestart_fees`）一起算；期初持股的手續費不算 |
 | 平均成本 | 買進時：（原成本 + 價金 + 手續費）÷ 新股數；賣出不改變均價；全部賣光後歸零 |
-| 已實現損益 | 賣出淨收 − 賣出股數 × 平均成本 |
+| 已實現損益 | 賣出淨收 − 賣出股數 × 平均成本。每筆賣出的金額與報酬率（÷ 賣出部分的平均成本）由 `ledger.realized_by_trade()` 算，與總損益用同一段重播、加總相等；畫面的近期成交與「全部成交」視窗顯示，買進列空白 |
 | 持股市值 | 股數 × 最新報價；**取不到報價時用成本**，避免總值突然掉下來（畫面會提示） |
 | 投入成本（持股） | 目前持股的平均成本 × 股數合計（含買進手續費）；只算還持有的股票，和「本金」不同。`PortfolioSnapshot.stock_cost` |
 | 未實現損益 | 市值 − 成本 |
@@ -160,20 +161,42 @@
 | 今日成交 | `sdk.stock.get_filled_detail(account)` | `order_no`、`symbol`、`buy_sell`（Buy/Sell）、`filled_qty`（股）、`filled_price`、`filled_date` |
 | 對帳單（定稿用，2026-12-07 實測） | `sdk.accounting.account_statment(account, from, to)`（日期 `YYYYMMDD`） | `filled_records[]`：`filled_date`、`order_no`、`filled_no`、`symbol`、`buy_sell`（B/S）、`order_type`（0 現股）、`filled_qty`（股）、`filled_amount`、`fee`、`tax`。買進 `net_amount` = −(金額+手續費)、賣出 = 金額−手續費−稅 |
 | 庫存 | `sdk.accounting.inventories(account)` | `position_summaries[]`：`symbol`、`symbol_name`、`order_type`（0 現股）、`current_quantity`（股）、`cost`（= `amount` 成交金額 + `fee` 手續費）、`average_filled_price`（2026-12-07 正式環境實測） |
+| 即時報價（2026-12-16 正式環境實測） | `sdk.init_realtime(account)` 後，從 `sdk.marketdata.rest_client.options` 取 `base_url`（已含 `/v1.0`）與 `bearer_token`，自己查 `{base_url}/stock/intraday/quote/{代號}`（等 10 秒為上限；401／403 重新取得權杖再查一次；404 = 查無此檔） | `symbol`、`name`、`bids[0].price`（最佳買價）、`lastPrice`（最後成交價）、`previousClose`（昨收）、`lastUpdated`（微秒） |
 
 - 新版 SDK 沒有模擬環境；回傳值可能包成 `{is_success, data, message}`，`unwrap()` 兩種都接受。
 - 本系統不呼叫 SDK 的 `place_order`、`modify_price`、`modify_volume`、`register_api_auth`。
 - 未使用但可擴充：`accounting.account_statment(account, from, to)`（對帳單，含實際手續費、交易稅、成交序號，
   可用來補抓歷史成交與校正估算費用）、`set_on_filled()` + `connect_websocket()`（成交主動回報）、
-  `accounting.bank_balance()`（交割戶餘額，可核對剩餘資金）、`init_realtime()`（富果行情）。
+  `accounting.bank_balance()`（交割戶餘額，可核對剩餘資金）。
+- 不用 SDK 的 `marketdata.rest_client.stock`：taishin_sdk 1.0.2 把 `/v1.0` 寫進網址，和電腦上的新版
+  `fugle_marketdata` 不相容（一取用就報「base_url must not include a version segment」），而且它的查詢沒有等待上限。
 
-## 7. 報價來源：證交所基本市況報導
+## 7. 報價來源
+
+**市值一律用最佳買價**（2026-12-16 使用者確認）：沒有買價才用最後成交價，再沒有才用昨收。
+理由：估的是「現在賣得掉的價格」；權證成交稀少時，最後成交價可能比現在的買價高很多
+（2026-12-16 實測：03254T 早上成交 1.35，中午買價只有 1.19）。
+
+### 台新即時報價（`MYMONEY_QUOTES=taishin`，2026-12-16 起這台電腦使用）
+
+- `quotes/broker.py` 的 `BrokerQuotes`：每次查報價時向同步流程借**目前登入中**的台新連線（重新登入後自動換新），
+  呼叫 `TaishinBroker.fetch_quotes()`（一檔查一次，欄位見第 6 節）。
+- 台新沒登入、查詢失敗或查不到的股票，改用證交所補上；台新失敗而證交所補上時，畫面提示「台新報價失敗，改用證交所」。兩邊都失敗才算報價更新失敗（沿用上次報價）。
+- 2026-12-16 實測（盤中，2480、03254T、05239T）：一般 0.13～0.16 秒查完 3 檔，最佳買價與證交所五檔買價第一檔相同；
+  台新沒登入時改用證交所正常。
+
+### 證交所基本市況報導（`twse`，也是台新的備援）
 
 - 網址：`https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_2330.tw|otc_2330.tw&json=1&delay=0`
 - 每檔同時查上市（`tse_`）與上櫃（`otc_`），不存在的那個會回傳空代號而被忽略；每次最多 40 檔。
-- 價格優先順序：最新成交價 `z` → 最佳買價 `b` 第一檔 → 昨收 `y`。
+- 價格優先順序：最佳買價 `b` 第一檔 → 最新成交價 `z` → 昨收 `y`（2026-12-16 前是成交價優先；但盤中 `z` 常常是 `-`，連當天成交 715 張的 2480 也是，所以實際上本來就大多顯示買價）。
 - 2026-12-07 實測：2330、6488（上櫃）、0050、00679B 均取得價格；不存在的 9999 被略過。
-- 這不是正式 API：太頻繁會被暫時封鎖，所以更新間隔下限是 5 秒；之後也可改用券商推送報價。
+- 這不是正式 API：太頻繁會被暫時封鎖，所以更新間隔下限是 5 秒。2026-12-16 盤中實測回應 0～20 秒不等，常超過 10 秒的等待上限。
+
+### 沒採用：凱基報價
+
+- 2026-12-16 實測 `api.Data.get_snapshots([...])`：一次查多檔、約 0.05 秒，股票正常，但**權證回的是前一天的資料**
+  （03254T、05239T 的時間是前一天、今日成交量 0），所以不用。
 
 ## 待實測確認
 
@@ -204,6 +227,8 @@
 - 兩家都只查「今日成交」：儀表板沒開的那天的成交不會自動補進來，需手動輸入（日後可用台新對帳單補抓）。
 - 時間一律是本機時間（台灣時間），沒有時區資訊。
 - 證交所公開報價與歷史收盤價都不是正式 API，可能隨時變更格式或限制存取（失敗只會變成警告）。
+- 台新報價要台新登入成功才有；它的網址與權杖取自 SDK 內部設定（`rest_client.options`），SDK 改版可能要跟著調整（失敗時自動改用證交所）。
+- 收盤補值用的是收盤價，盤中市值用的是最佳買價，兩者口徑略有不同。
 - 收盤補值是估計值：13:40 以後的盤後零股成交不算進當天；除權息當天的股價下跌在股利入帳前會先反映成下跌。
 - 記帳前的走勢與各年度損益以成本計（沒有當時每天的持股市值）：持股未賣出前的漲跌不會反映，賣出那天才一次反映；開始記帳那天起才含未實現損益。歷年明細要自己從銀行交割戶明細與券商已實現損益整理成 CSV。
 
@@ -211,5 +236,6 @@
 
 - **新券商**：在 `mymoney/brokers/` 新增一個類別，實作 `name` 與 `fetch_new_trades()`（可選 `fetch_positions()`（含成本，可匯入期初持股）或 `fetch_holdings()`（只有股數，只能對帳）、`close()`），
   在 `brokers/__init__.py` 的 `create_trade_source()` 註冊，並寫對應測試（用假的 SDK 物件，不連真實帳號）。
-- **新報價來源**：在 `mymoney/quotes/` 實作 `fetch_quotes()`，在 `quotes/__init__.py` 註冊。
+- **新報價來源**：在 `mymoney/quotes/` 實作 `fetch_quotes()`，在 `quotes/__init__.py` 註冊。要登入才有的券商報價：
+  在券商類別加 `fetch_quotes()`，用 `BrokerQuotes(券商名稱, find_broker, 備援來源)` 註冊（可選 `warnings` 屬性給畫面提示）。
 - **改資料表**：在 `storage.py` 的 `_MIGRATIONS` 新增一步，並在 `tests/test_storage.py` 加升級測試。
