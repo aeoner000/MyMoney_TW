@@ -14,14 +14,33 @@
 
 ## 2. 安裝
 
+1. 下載專案：`git clone` 或下載 ZIP 解壓，放在任一資料夾（下面以「專案資料夾」稱呼）。
+2. **先放台新 SDK 安裝檔**：把台新提供的 `taishin_sdk-1.0.2-cp37-abi3-win_amd64.whl` 放進專案資料夾的 `vendor\`
+   （沒有這個資料夾就自己建）。`pyproject.toml` 指定從這裡安裝台新 SDK，**沒放的話 `uv sync` 會失敗，只用模擬資料也一樣**。
+   這個檔案由台新提供、本專案不附，取得方式見第 5.1 節。版本不同時，改用 `uv add .\vendor\你的檔名.whl`。
+3. 安裝並啟動：
+
 ```powershell
-cd D:\ALL_FILE_IN_HERE\python\project\MyMoney_TW
-uv sync                       # 依 uv.lock 安裝固定版本的套件到 .venv
+cd 專案資料夾
+uv sync                       # 依 uv.lock 安裝固定版本的套件到 .venv（凱基 kgisuperpy 是公開套件，會自動安裝）
 copy .env.example .env        # 建立自己的設定檔（不會提交到 Git）
 uv run streamlit run dashboard/app.py
 ```
 
 瀏覽器會自動開啟 `http://localhost:8501`。關閉：在終端機按 `Ctrl+C`。
+
+不在 Git 裡、要自己準備的檔案：
+
+| 檔案 | 放哪裡 | 說明 |
+|---|---|---|
+| 台新 SDK wheel | `vendor\` | 見上面第 2 步 |
+| `.env` | 專案資料夾根目錄 | 從 `.env.example` 複製；含帳密，不要上傳 |
+| 台新憑證 `.pfx` | `secrets\` | 第 5.1 節；路徑填在 `TAISHIN_CERT_PATH` |
+| 凱基 CA 憑證 | Windows 憑證區 | 第 5.2 節；不是放在專案裡的檔案 |
+| 資料庫 | `data\mymoney.db` | 第一次執行自動建立；位置可用 `MYMONEY_DB_PATH` 改 |
+| 歷年明細 CSV | 自己決定（例如 `data\`） | 選用，第 4.4 節 |
+
+`vendor\`、`secrets\`、`data\`、`log\`、`.env` 都已列在 `.gitignore`，不會被提交。
 
 ## 3. `.env` 設定
 
@@ -118,11 +137,12 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
 
 ## 5. 建立券商連線
 
-整體順序：**台新 → 凱基 → 執行連線檢查 → 開儀表板**。兩家的 SDK 已安裝在專案裡
-（台新 `taishin_sdk` 1.0.2、凱基 `kgisuperpy` 2.1.4），你只需要準備憑證並在 `.env` 填帳密。
+整體順序：**台新 → 凱基 → 執行連線檢查 → 開儀表板**。第 2 節的 `uv sync` 已裝好兩家的 SDK
+（台新 `taishin_sdk` 1.0.2、凱基 `kgisuperpy` 2.1.4），接下來要準備憑證並在 `.env` 填帳密。
 本系統只呼叫登入與查詢，**不會下單**。
 
-> `.env` 已預先建立好：`MYMONEY_BROKERS=taishin,kgi`、`MYMONEY_QUOTES=taishin`（2026-12-16 由 `twse` 改成台新報價），只差帳密欄位。
+> 在 `.env` 把 `MYMONEY_BROKERS` 改成要接的券商（例如 `taishin,kgi`，只接一家就填一家），
+> `MYMONEY_QUOTES` 建議填 `taishin`（要有接台新；沒有就填 `twse`），再填帳密欄位。
 > 帳密請自己用記事本填，不要貼到聊天或任何網站上。
 
 **兩家帳密相同時，可以只存一份在 Windows 認證管理員**，不寫進 `.env`：
@@ -139,15 +159,16 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
 
 1. **確認 API 已啟用**：台新新一代 API 需先簽署 API 使用同意書（官方說明簽署後隔天生效）。
    登入時若出現「同意書未簽署」類的錯誤，請依台新官網或營業員指示完成簽署。
+   **SDK 安裝檔（wheel）**：依上面官方文件的說明下載 Python 版 SDK，放進 `vendor\`（第 2 節）。
 2. **準備憑證（.pfx）**：
-   1. 安裝 `下載\台新憑證e管家.exe`，用它申請或下載憑證。
+   1. 從台新官網下載並安裝「台新憑證 e 管家」，用它申請或下載憑證。
    2. 在憑證 e 管家中**匯出 .pfx 檔**並設定憑證密碼（官方說明：「憑證快遞」的憑證不能用於 API）。
-   3. 把 .pfx 放到 `MyMoney_TW\secrets\`（此資料夾不會提交到 Git）。
+   3. 把 .pfx 放到專案資料夾的 `secrets\`（沒有就自己建；此資料夾不會提交到 Git）。
 3. **填 `.env`**：
    ```ini
    TAISHIN_PERSONAL_ID=身分證字號
    TAISHIN_PASSWORD=登入密碼
-   TAISHIN_CERT_PATH=D:\ALL_FILE_IN_HERE\python\project\MyMoney_TW\secrets\你的憑證.pfx
+   TAISHIN_CERT_PATH=專案資料夾的完整路徑\secrets\你的憑證.pfx
    TAISHIN_CERT_PASSWORD=憑證密碼
    TAISHIN_ACCOUNT=                 # 只有一個證券帳號可留空
    ```
@@ -160,8 +181,8 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
 官方文件：<https://superpy.kgieworld.com.tw/kgipythonapi/guide/tw/prefix>
 
 1. **API 資格**：已開通（簽署 API 風險預告書暨使用同意書）。
-2. **CA 憑證**：依官方「前置準備」頁在這台電腦安裝並啟用凱基 CA 憑證（登入時會做 CA 驗證）。
-   `下載\API_AutoVF_TSEC.zip` 是凱基的 API 驗證工具（內含凱基憑證元件），若凱基要求完成驗證測試，
+2. **CA 憑證**：依官方「前置準備」頁在要執行本系統的電腦安裝並啟用凱基 CA 憑證（登入時會做 CA 驗證）。
+   凱基提供的 `API_AutoVF_TSEC.zip` 是 API 驗證工具（內含凱基憑證元件），若凱基要求完成驗證測試，
    請依凱基指示自行使用；本系統不會執行它。
    **注意**：驗證工具附的 `careg.bat` 會把**舊版（2.5.12）64 位元憑證元件**註冊進 Windows，
    之後 Python 登入正式環境會在憑證檢查時當掉（`access violation`，有時還伴隨「請確認該帳戶權限」）。
@@ -170,7 +191,7 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
    regsvr32 "C:\Program Files\Common Files\KGICGCAPIATL2x64.dll"
    ```
    出現「DllRegisterServer 成功」即可（錯誤碼 `0x80070005` 代表沒用系統管理員身分）。
-   要換回舊版，再執行一次 `careg.bat`。（2026-12-07 在這台電腦實測）
+   要換回舊版，再執行一次 `careg.bat`。（2026-12-07 實測）
 3. **填 `.env`**：
    ```ini
    KGI_PERSON_ID=身分證字號
@@ -184,7 +205,7 @@ CSV 第一列是欄位名稱 `date,kind,amount,note`，之後一列一筆（UTF-
 ### 5.3 連線檢查
 
 ```powershell
-cd D:\ALL_FILE_IN_HERE\python\project\MyMoney_TW
+cd 專案資料夾
 uv run python scripts/check_connection.py            # 兩家都檢查
 uv run python scripts/check_connection.py taishin    # 只檢查台新
 ```
@@ -198,7 +219,7 @@ uv run python scripts/check_connection.py taishin    # 只檢查台新
 | 「找不到憑證檔」 | `TAISHIN_CERT_PATH` 路徑打錯，或 .pfx 不在那裡 |
 | 登入失敗：密碼／憑證相關 | 檢查密碼與憑證密碼；憑證是否過期、是否為「憑證快遞」 |
 | 登入失敗：同意書未簽署 | 完成台新 API 同意書簽署，隔天再試 |
-| 凱基登入失敗：CA 驗證 | 這台電腦尚未安裝或啟用凱基 CA 憑證 |
+| 凱基登入失敗：CA 驗證 | 執行本系統的電腦尚未安裝或啟用凱基 CA 憑證 |
 | 凱基 `access violation`、`[Login2][CheckCAInfo]` 後失敗 | 64 位元憑證元件版本太舊，依 5.2 第 2 點重新註冊 |
 | 凱基卡在 `InitRetriveTime`、`errcode: 12029` | 連不上凱基主機（測試主機晚上常不開），改時段或改用正式環境 |
 | 「有 N 個凱基證券帳號，請設定 KGI_ACCOUNT」 | 用 `--show-values` 看帳號後填入 `.env` |
@@ -333,7 +354,7 @@ powershell -ExecutionPolicy Bypass -File scripts\schedule.ps1 -StopDashboard   #
 | 「取不到報價，暫以成本計算市值」 | 代號打錯、該股暫停交易，或報價服務暫時擋下過於頻繁的請求；把更新間隔調長 |
 | 「報價更新失敗，暫用上次報價」 | 網路中斷，或報價網站太慢（證交所報價常要 10 秒以上）；恢復後自動更新。常常出現時：改用 `MYMONEY_QUOTES=taishin`，並檢查 DNS（下一列） |
 | 「台新報價失敗，改用證交所：…」 | 台新報價這次查不到，已改用證交所補上，市值照常更新；偶爾出現不用處理 |
-| 同步或報價常常剛好慢 7～11 秒 | 電腦查網址位址（DNS）卡住。2026-12-16 實測：優先順序最高的 Radmin VPN 網路卡設了只服務校內的 DNS（`140.122.65.9`），每次被拒絕後才改問 `8.8.8.8`，多等約 7 秒。把那張網路卡的 DNS 拿掉或改成 `8.8.8.8`（要系統管理員權限）；用 `Resolve-DnsName mis.twse.com.tw -DnsOnly -QuickTimeout` 量，正常應在 1 秒內 |
+| 同步或報價常常剛好慢 7～11 秒 | 電腦查網址位址（DNS）卡住。常見原因：裝了 VPN 軟體，它的虛擬網路卡優先順序最高，又設了只服務內部網路的 DNS，每次被拒絕後才改問下一個 DNS，多等約 7 秒（2026-12-16 實測）。把那張網路卡的 DNS 拿掉或改成公開 DNS（例如 `8.8.8.8`，要系統管理員權限）；用 `Resolve-DnsName mis.twse.com.tw -DnsOnly -QuickTimeout` 量，正常應在 1 秒內 |
 | 「kgi 無法啟用」／「taishin 無法啟用」 | 訊息會寫原因：`.env` 缺帳密、憑證問題；先跑第 5.3 節的連線檢查 |
 | 對帳差 1000 倍 | 券商欄位單位和假設不同，見 [待實測確認](DESIGN.md#待實測確認) |
 | 埠 8501 被占用 | `uv run streamlit run dashboard/app.py --server.port 8502` |
@@ -341,7 +362,7 @@ powershell -ExecutionPolicy Bypass -File scripts\schedule.ps1 -StopDashboard   #
 ## 9. 備份與換電腦
 
 - **備份**：先關閉儀表板，複製 `data/mymoney.db`（和 `.env`）到安全的地方。這兩個檔都含個人資料，不要上傳到公開位置。
-- **換電腦**：安裝 uv → 複製整個專案資料夾（或 `git clone`）→ 放回 `data/mymoney.db`、`.env`、`secrets/` 的憑證、`vendor/` 的台新 wheel → `uv sync`。
+- **換電腦**：安裝 uv → 複製整個專案資料夾（或 `git clone`）→ 放回 `data/mymoney.db`、`.env`、`secrets/` 的憑證、`vendor/` 的台新 wheel → `uv sync`；凱基 CA 憑證要在新電腦重新安裝。
 - 舊版資料庫打開時會自動升級資料表，不需要手動處理。
 
 ## 10. 開發者命令
