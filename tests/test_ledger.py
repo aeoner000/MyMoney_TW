@@ -44,17 +44,17 @@ def test_buy_reduces_cash_and_fee_goes_into_cost():
     assert s.missing_quotes == ("2330",)
 
 
-def test_partial_sell_realizes_pnl_on_average_cost():
+def test_partial_sell_realizes_pnl_first_in_first_out():
     trades = [
         trade("1", Side.BUY, 1000, "100", minute=1),
         trade("2", Side.BUY, 1000, "200", minute=2),
         trade("3", Side.SELL, 1000, "180", fee="10", tax="540", minute=3),
     ]
     s = build_snapshot(DEPOSIT, trades, {}, AT)
-    # 平均成本 150；賣 1000 股淨收 180000-550=179450，成本 150000
-    assert s.realized_pnl == D("29450")
+    # 先進先出：賣掉的是 100 那批；淨收 180000-550=179450，成本 100000
+    assert s.realized_pnl == D("79450")
     assert s.positions[0].quantity == 1000
-    assert s.positions[0].avg_cost == D("150")
+    assert s.positions[0].avg_cost == D("200")  # 剩下的是 200 那批
     assert s.cash == D("1000000") - 100000 - 200000 + D("179450")
 
 
@@ -68,9 +68,9 @@ def test_realized_by_trade_per_sale_adds_up_to_snapshot():
     ]
     sales = realized_by_trade(trades)
     assert set(sales) == {("test", "3"), ("test", "4")}  # 只有賣出才有
-    assert (sales[("test", "3")].cost, sales[("test", "3")].pnl) == (D("150000"), D("29450"))
-    assert sales[("test", "4")].pnl == D("-15000")  # 120×500 − 150×500
-    assert sales[("test", "4")].pnl_pct == D("-20")
+    assert (sales[("test", "3")].cost, sales[("test", "3")].pnl) == (D("100000"), D("79450"))
+    assert sales[("test", "4")].pnl == D("-40000")  # 120×500 − 200×500（第二批）
+    assert sales[("test", "4")].pnl_pct == D("-40")
     total = sum((s.pnl for s in sales.values()), D(0))
     assert total == build_snapshot(DEPOSIT, trades, {}, AT).realized_pnl
     with pytest.raises(LedgerError):
@@ -86,6 +86,70 @@ def test_sell_all_then_rebuy_starts_fresh_cost():
     s = build_snapshot(DEPOSIT, trades, {}, AT)
     assert s.realized_pnl == D("20000")
     assert s.positions[0].avg_cost == D("90")
+
+
+# ---- 先進先出：賣出從最早買進的那批扣起，後來買的留在庫存 ----
+DAY1, DAY2 = datetime(2026, 12, 16, 13, 30), datetime(2026, 12, 17, 9, 22)
+AFTER = DAY2.replace(hour=14)
+
+
+def at(tid, side, qty, price, when, fee="0", tax="0"):
+    return Trade("test", tid, "05239T", side, qty, D(price), D(fee), D(tax), when)
+
+
+def test_sell_takes_oldest_lot_and_rebought_lot_stays():
+    # 昨天 3.98 買 12,000；今天 3.27 買 12,000、3.25 賣 12,000（同一時間記錄）
+    trades = [
+        at("1", Side.BUY, 12000, "3.98", DAY1, fee="68"),
+        at("2", Side.BUY, 12000, "3.27", DAY2, fee="55"),
+        at("3", Side.SELL, 12000, "3.25", DAY2, fee="55", tax="117"),
+    ]
+    sale = realized_by_trade(trades)[("test", "3")]
+    assert (sale.cost, sale.pnl) == (D("47828"), D("-9000"))  # 賣掉昨天那批：38,828 − 47,828
+    quotes = {"05239T": Quote("05239T", D("3.25"), AFTER)}
+    s = build_snapshot(DEPOSIT, trades, quotes, AFTER)
+    (p,) = s.positions
+    assert (p.quantity, p.buy_price, p.cost_basis) == (12000, D("3.27"), D("39295"))  # 留下今天買回的
+    assert p.unrealized_pnl.quantize(D(1)) == D("-295")  # 39,000 − 39,295
+    assert s.realized_pnl == D("-9000")
+
+
+def test_same_day_sell_before_buy_is_not_oversell():
+    trades = [
+        at("1", Side.SELL, 1000, "90", DAY2.replace(minute=1)),  # 先賣
+        at("2", Side.BUY, 1000, "80", DAY2.replace(minute=5)),  # 後買
+    ]
+    assert realized_by_trade(trades)[("test", "1")].pnl == D("10000")  # 90 − 80
+    assert build_snapshot(DEPOSIT, trades, {}, AFTER).positions == ()
+
+
+def test_sell_spanning_several_lots():
+    trades = [
+        at("1", Side.BUY, 1000, "100", DAY1),
+        at("2", Side.BUY, 1000, "200", DAY1.replace(minute=31)),
+        at("3", Side.BUY, 500, "80", DAY2),
+        at("4", Side.SELL, 1500, "120", DAY2),
+    ]
+    sale = realized_by_trade(trades)[("test", "4")]
+    # 第一批 1,000 股（100,000）＋第二批 500 股（100,000）
+    assert sale.cost == D("200000")
+    assert sale.pnl == D("-20000")
+    (p,) = build_snapshot(DEPOSIT, trades, {}, AFTER).positions
+    assert (p.quantity, p.avg_cost) == (1000, D("140"))  # 第二批剩 500 股（200）＋今天 500 股（80）
+    with pytest.raises(LedgerError, match="帳上只有 2500 股"):
+        realized_by_trade([*trades[:3], at("4", Side.SELL, 2600, "120", DAY2)])
+
+
+def test_buy_price_excludes_fees_and_follows_remaining_lots():
+    trades = [
+        at("1", Side.BUY, 1000, "100", DAY1, fee="142"),
+        at("2", Side.BUY, 1000, "110", DAY1, fee="156"),
+        at("3", Side.SELL, 500, "120", DAY2, fee="85", tax="180"),
+    ]
+    (p,) = build_snapshot(DEPOSIT, trades, {}, AFTER).positions
+    # 第一批剩 500 股（價金 50,000、成本 50,071）＋第二批 1,000 股（110,000、110,156）
+    assert p.buy_price == D("160000") / D("1500")  # 成交價平均，不含手續費
+    assert p.avg_cost == D("160227") / D("1500")
 
 
 def test_quote_drives_market_value_and_return():

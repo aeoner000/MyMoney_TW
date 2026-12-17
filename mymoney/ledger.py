@@ -1,9 +1,9 @@
-"""帳本計算：由本金異動、成交與報價，確定性地算出剩餘資金、持股與損益（平均成本法）。"""
+"""帳本計算：由本金異動、成交與報價，確定性地算出剩餘資金、持股與損益（先進先出）。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
@@ -26,9 +26,49 @@ class LedgerError(ValueError):
 
 
 @dataclass(slots=True)
+class _Lot:
+    """一筆買進還留在手上的部分。"""
+
+    quantity: int
+    cost: Decimal  # 含買進手續費
+    buy_amount: Decimal  # 只有成交價金，用來算買進均價
+
+
+@dataclass(slots=True)
 class _Holding:
-    quantity: int = 0
-    total_cost: Decimal = Decimal(0)
+    """一檔股票的持有，按買進先後排成一批一批。"""
+
+    lots: list[_Lot] = field(default_factory=list)
+
+    @property
+    def quantity(self) -> int:
+        return sum(lot.quantity for lot in self.lots)
+
+    @property
+    def total_cost(self) -> Decimal:
+        return sum((lot.cost for lot in self.lots), Decimal(0))
+
+    @property
+    def buy_amount(self) -> Decimal:
+        return sum((lot.buy_amount for lot in self.lots), Decimal(0))
+
+    def take(self, qty: int) -> Decimal:
+        """先進先出取出 qty 股（從最早買進的那批扣起），回傳取出部分的持有成本（含買進手續費）。"""
+        cost = Decimal(0)
+        while qty > 0:
+            lot = self.lots[0]
+            if qty >= lot.quantity:
+                cost += lot.cost
+                qty -= lot.quantity
+                self.lots.pop(0)
+                continue
+            part = lot.cost * qty / lot.quantity
+            lot.buy_amount -= lot.buy_amount * qty / lot.quantity
+            lot.cost -= part
+            lot.quantity -= qty
+            cost += part
+            qty = 0
+        return cost
 
 
 def holdings_by_symbol(trades: Iterable[Trade], as_of: datetime | None = None) -> dict[str, int]:
@@ -81,7 +121,7 @@ def build_snapshot(
 
 @dataclass(frozen=True, slots=True)
 class Sale:
-    """一筆賣出的已實現損益（平均成本法；已扣買進與賣出的手續費、交易稅）。"""
+    """一筆賣出的已實現損益（先進先出；已扣買進與賣出的手續費、交易稅）。"""
 
     cost: Decimal  # 賣出部分的持有成本（含買進手續費）
     pnl: Decimal  # 賣出淨收入 − 持有成本
@@ -92,28 +132,35 @@ class Sale:
 
 
 def _replay(trades: Iterable[Trade]) -> tuple[dict[str, _Holding], dict[tuple[str, str], Sale]]:
-    """依時間重算持股，回傳（各股持有狀態, 每筆賣出的損益 {(券商, 成交序號): Sale}）。"""
+    """依日期重算持股，回傳（各股持有狀態, 每筆賣出的損益 {(券商, 成交序號): Sale}）。
+
+    跟券商 App 一樣先進先出：賣出從最早買進的那批扣起，扣到的成本算已實現；後來買的留在庫存，
+    以它自己的買進成本算未實現。即時成交與對帳單都沒有可靠的逐筆時間，所以同一天的買進
+    先排進庫存（排在之前的庫存後面）再處理當天的賣出，當天先賣後買也不會誤判超賣。
+    """
     holdings: dict[str, _Holding] = {}
     sales: dict[tuple[str, str], Sale] = {}
-    ordered = sorted(trades, key=lambda t: (t.traded_at, t.side is Side.SELL, t.broker, t.trade_id))
-    for t in ordered:
+    days: dict[tuple[date, str], list[Trade]] = {}
+    for t in sorted(trades, key=lambda t: (t.traded_at, t.broker, t.trade_id)):
         if t.quantity <= 0:
             raise LedgerError(f"成交股數必須為正數：{t.broker}/{t.trade_id}")
-        h = holdings.setdefault(t.symbol, _Holding())
-        if t.side is Side.BUY:
-            h.quantity += t.quantity
-            h.total_cost += t.gross_amount + t.fee + t.tax
-            continue
-        if t.quantity > h.quantity:
-            raise LedgerError(
-                f"{t.symbol} 在 {t.traded_at:%Y-%m-%d %H:%M} 賣出 {t.quantity} 股，"
-                f"但帳上只有 {h.quantity} 股（{t.broker}/{t.trade_id}）。"
-                "如果是開始記帳前就持有的股票，請到「對帳」分頁從券商庫存匯入期初持股，或用「手動新增成交」補上。"
-            )
-        cost_out = h.total_cost * t.quantity / h.quantity
-        sales[(t.broker, t.trade_id)] = Sale(cost_out, t.cash_change - cost_out)
-        h.quantity -= t.quantity
-        h.total_cost = Decimal(0) if h.quantity == 0 else h.total_cost - cost_out
+        days.setdefault((t.traded_at.date(), t.symbol), []).append(t)
+    for (_day, symbol), group in sorted(days.items(), key=lambda kv: kv[0]):
+        h = holdings.setdefault(symbol, _Holding())
+        h.lots += [
+            _Lot(t.quantity, t.gross_amount + t.fee + t.tax, t.gross_amount) for t in group if t.side is Side.BUY
+        ]
+        for t in group:
+            if t.side is Side.BUY:
+                continue
+            if t.quantity > h.quantity:
+                raise LedgerError(
+                    f"{t.symbol} 在 {t.traded_at:%Y-%m-%d %H:%M} 賣出 {t.quantity} 股，"
+                    f"但帳上只有 {h.quantity} 股（{t.broker}/{t.trade_id}）。"
+                    "如果是開始記帳前就持有的股票，請到「對帳」分頁從券商庫存匯入期初持股，或用「手動新增成交」補上。"
+                )
+            cost_out = h.take(t.quantity)
+            sales[(t.broker, t.trade_id)] = Sale(cost_out, t.cash_change - cost_out)
     return holdings, sales
 
 
@@ -128,6 +175,7 @@ def _position(symbol: str, h: _Holding, quote: Quote | None, as_of: datetime) ->
         symbol=symbol,
         quantity=h.quantity,
         avg_cost=h.total_cost / h.quantity,
+        buy_price=h.buy_amount / h.quantity,
         market_price=quote.price if usable else None,
         name=quote.name if quote is not None else "",
     )

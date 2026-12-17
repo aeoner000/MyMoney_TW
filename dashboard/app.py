@@ -483,9 +483,9 @@ def trades_dialog() -> None:
                 "交易稅": st.column_config.NumberColumn(format="localized"),
                 "現金變動": st.column_config.NumberColumn(format="%+,.0f"),
                 "已實現損益": st.column_config.TextColumn(
-                    help="賣出淨收入 − 平均持有成本（含買賣手續費與交易稅）；買進列空白"
+                    help="賣出淨收入 − 持有成本（含買賣手續費與交易稅）。先進先出：賣出先扣最早買進的那批；買進列空白"
                 ),
-                "報酬率%": st.column_config.TextColumn(help="已實現損益 ÷ 賣出部分的平均持有成本"),
+                "報酬率%": st.column_config.TextColumn(help="已實現損益 ÷ 賣出部分的持有成本"),
                 "來源": st.column_config.TextColumn(help="估算：今日即時成交，費用依費率估；對帳單：券商實際費用"),
             },
         )
@@ -938,15 +938,19 @@ def holdings_card(s: PortfolioSnapshot) -> None:
             mv = p.market_value if p.market_value is not None else p.cost_basis
             ret = None if p.unrealized_pnl is None or not p.cost_basis else p.unrealized_pnl / p.cost_basis * 100
             price = "—" if p.market_price is None else f"{p.market_price:,.2f}"
+            buy = "—" if p.buy_price is None else f"{p.buy_price:,.2f}"
             body.append(
                 f"<tr><td>{escape(p.symbol)} <span class='mm-muted'>{escape(p.name)}</span></td>"
-                f"<td>{'••••' if privacy_on() else f'{p.quantity:,}'}</td><td>{p.avg_cost:,.2f}</td><td>{price}</td>"
+                f"<td>{'••••' if privacy_on() else f'{p.quantity:,}'}</td><td>{buy}</td><td>{p.avg_cost:,.2f}</td>"
+                f"<td>{price}</td>"
                 f"<td>{money(mv)}</td><td class='{tone(p.unrealized_pnl)}'>{money(p.unrealized_pnl, sign=True)}</td>"
                 f"<td class='{tone(ret)}'>{pct_text(ret)}</td>"
                 f"<td>{(mv / eq * 100 if eq > 0 else Decimal(0)):.1f}%</td></tr>"
             )
         html(
-            "<table class='mm-t mm-n'><thead><tr><th>股票</th><th>股數</th><th>均價</th><th>現價</th><th>市值</th>"
+            "<table class='mm-t mm-n'><thead><tr><th>股票</th><th>股數</th>"
+            "<th title='買進成交價的平均，不含手續費'>買進價</th>"
+            "<th title='含買進手續費的每股成本，未實現損益以此計算'>成本價</th><th>現價</th><th>市值</th>"
             f"<th>未實現</th><th>報酬率</th><th>占比</th></tr></thead><tbody>{''.join(body)}</tbody></table>"
         )
 

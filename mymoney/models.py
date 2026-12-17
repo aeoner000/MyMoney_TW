@@ -162,6 +162,7 @@ class Position:
     avg_cost: Decimal  # 含買進手續費的每股平均成本
     market_price: Decimal | None = None
     name: str = ""
+    buy_price: Decimal | None = None  # 買進均價（只有成交價，不含手續費）
 
     @property
     def cost_basis(self) -> Decimal:
