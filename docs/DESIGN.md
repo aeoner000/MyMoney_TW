@@ -18,7 +18,8 @@
                其他時候只用資料庫與上次報價重算：
                1. 對帳單定稿：開始記帳後到昨天還沒定稿的日子，用對帳單取代即時成交
                2. 各來源取今日成交 → storage 寫入（依成交序號去重）
-               3. 對持有中的股票取報價（失敗沿用上次報價）
+               3. 對持有中的股票取報價（失敗沿用上次報價）；順便存下股名，
+                  成交過但還沒有股名的代號另外補查（查不到的一天最多查一次）
                4. ledger.build_snapshot() 算本金快照；每分鐘最多記一筆本金走勢
                5. 向券商查庫存；每次都用最近查到的庫存和最新帳本對帳
                      │
@@ -111,17 +112,19 @@
 | `cash_flows` | 本金異動：`DEPOSIT` 投入、`WITHDRAW` 提出、`DIVIDEND` 現金股利、`FEE_REBATE` 手續費退佣、`PRESTART_GAIN` 記帳前累計損益（v5 起） | flow_id |
 | `equity_history` | 本金走勢：時間、投入本金、剩餘資金、持股市值、本金價值、來源 `source`（v6 起：`live` 即時、`close_est` 收盤補值估計） | as_of |
 | `app_state` | 簡單狀態（v6 起）：`closes_checked_through` 收盤補值已處理到哪一天（含） | key |
+| `stock_names` | 查到過的股名（v7 起）：代號、股名；來自報價與券商庫存，賣光後仍保留，只供畫面顯示 | symbol |
 | `sync_state` | 各券商已用對帳單定稿到哪一天（`finalized_through`，含當天） | broker |
 | `history_events` | 記帳前歷年明細（v5 起）：日期、種類（`DEPOSIT`、`WITHDRAW`、`REALIZED`、`DIVIDEND`、`REBATE`、`INTEREST`、`OTHER`）、金額（本金進出為正數，其他帶正負號）、備註；每次匯入整份取代 | seq |
 | `prestart_fees` | 月退制券商：開始記帳前已付、折讓還沒退回的月份手續費合計（從對帳單查一次後存下；0 也存，代表查過） | （broker, month） |
 
-- 資料表版本記在 `PRAGMA user_version`（目前 6）。改資料表時在 `storage.py` 的 `_MIGRATIONS` 加一步；每步在同一個交易中執行，失敗整步回滾。
+- 資料表版本記在 `PRAGMA user_version`（目前 7）。改資料表時在 `storage.py` 的 `_MIGRATIONS` 加一步；每步在同一個交易中執行，失敗整步回滾。
 - v0 → v1：`trades` 加 `fees_estimated`；`cash_flows` 允許 `DIVIDEND`。
 - v1 → v2：`cash_flows` 允許 `FEE_REBATE`。
 - v2 → v3：新增 `sync_state`。
 - v3 → v4：新增 `prestart_fees`。
 - v4 → v5：`cash_flows` 允許 `PRESTART_GAIN`；新增 `history_events`。
 - v5 → v6：`equity_history` 加 `source`（舊紀錄為 `live`）；新增 `app_state`。
+- v6 → v7：新增 `stock_names`；舊成交的股名在下次同步時補查。
 - 定稿（`Storage.replace_history`）在同一個交易裡：刪除範圍內這家券商的 API 成交（不含 `manual-`、`opening-`）→
   寫入對帳單成交 → 更新 `sync_state`；任一步失敗整筆回滾。
 

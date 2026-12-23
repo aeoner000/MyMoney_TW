@@ -175,6 +175,7 @@ class Tracker:
         self.startup_warnings = list(startup_warnings)
         self._fees_for = fees_for
         self._quotes: dict[str, Quote] = {}
+        self._names_tried: dict[str, date] = {}  # 補查過股名的代號與日期：查不到的一天最多查一次
         self._last_saved = storage.latest_snapshot_time()
         self._broker_qty: dict[str, dict[str, int]] = {}  # 最近一次查到的券商庫存股數
         self._holdings_checked_at: datetime | None = None
@@ -383,10 +384,30 @@ class Tracker:
         self._backfill_closes(result)
         self._build_snapshot(result, trades)
         self._save_snapshot(result)
+        self._save_names(trades)
         self._last_sync = self._last_attempt = result.last_sync_at = result.as_of
         self._sync_error = None
         self._last_result = result
         return result
+
+    def _save_names(self, trades: list[Trade]) -> None:
+        """記住報價與券商庫存帶回的股名；成交過但還沒有股名的代號（多半已賣光）另外補查。
+
+        股名只影響顯示，查不到或查詢失敗都不出警告，隔天或重開程式後再試。
+        """
+        found = {p.symbol: p.name for positions in self._positions.values() for p in positions if p.name}
+        found |= {s: q.name for s, q in self._quotes.items() if q.name}
+        known = self.storage.stock_names().keys() | found.keys()
+        today = self._clock().date()
+        missing = sorted({t.symbol for t in trades} - known)
+        missing = [s for s in missing if self._names_tried.get(s) != today]
+        if missing:
+            self._names_tried.update(dict.fromkeys(missing, today))
+            try:
+                found |= {s: q.name for s, q in self.quote_source.fetch_quotes(missing).items() if q.name}
+            except Exception:  # noqa: BLE001, S110 — 只是補顯示用的股名，不能影響同步
+                pass
+        self.storage.save_stock_names(found)
 
     def _build_snapshot(self, result: RefreshResult, trades: list[Trade]) -> None:
         quotes = self._quotes

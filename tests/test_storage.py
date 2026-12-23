@@ -189,3 +189,31 @@ def test_snapshot_source_and_close_progress():
     st.set_closes_checked_through(date(2026, 12, 5))
     st.set_closes_checked_through(date(2026, 12, 7))
     assert st.closes_checked_through() == date(2026, 12, 7)
+
+
+def test_upgrade_from_version_6_adds_stock_names_and_keeps_trades(tmp_path):
+    db = tmp_path / "v6.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(_BASE_SCHEMA)
+    for step in _MIGRATIONS[:6]:
+        for sql in step:
+            conn.execute(sql)
+    conn.execute("PRAGMA user_version = 6")
+    conn.execute(
+        "INSERT INTO trades (broker, trade_id, symbol, side, quantity, price, fee, tax, traded_at, recorded_at)"
+        " VALUES ('mock', 'T1', '3498', 'BUY', 1000, '150', '20', '0', '2026-12-07T09:00:00', '2026-12-07T09:01:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    st = Storage(db)
+    assert st.schema_version == SCHEMA_VERSION
+    assert [t.symbol for t in st.list_trades()] == ["3498"]
+    assert st.stock_names() == {}
+
+
+def test_stock_names_update_but_blank_never_overwrites():
+    st = Storage(":memory:")
+    st.save_stock_names({"3498": "陽程", "6526": " ", "2480": "舊名"})
+    st.save_stock_names({"3498": "", "2480": "敦陽科"})
+    assert st.stock_names() == {"3498": "陽程", "2480": "敦陽科"}

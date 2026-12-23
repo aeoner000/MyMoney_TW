@@ -519,3 +519,79 @@ def test_relogin_settings_from_env(monkeypatch, tmp_path):
     monkeypatch.delenv("MYMONEY_RELOGIN_ON_ERROR")
     s = load_settings(env_file=None)
     assert (s.relogin_hours, s.relogin_on_error) == (6, True)
+
+
+class NamedQuotes:
+    """會回股名的報價來源；fail_on 內的代號一被查就出錯。"""
+
+    name = "named"
+
+    def __init__(self, names, fail_on=()) -> None:
+        self.names = names
+        self.fail_on = set(fail_on)
+        self.calls: list[list[str]] = []
+
+    def fetch_quotes(self, symbols):
+        self.calls.append(list(symbols))
+        if self.fail_on & set(symbols):
+            raise ConnectionError("網路中斷")
+        return {s: Quote(s, Decimal("100"), NOW, self.names[s]) for s in symbols if s in self.names}
+
+
+def _trade(trade_id, symbol, side, minute):
+    at = NOW.replace(hour=10, minute=minute)
+    return Trade("manual", trade_id, symbol, side, 1000, Decimal("100"), Decimal(0), Decimal(0), at)
+
+
+def _storage_with_sold_stock():
+    st = _storage()
+    st.add_trades(
+        [
+            _trade("a", "3088", Side.BUY, 0),
+            _trade("b", "3498", Side.BUY, 1),
+            _trade("c", "3498", Side.SELL, 2),
+        ],
+        recorded_at=NOW,
+    )
+    return st
+
+
+def test_sold_out_stock_name_is_looked_up_once_and_kept():
+    clock = Clock(NOW)
+    st = _storage_with_sold_stock()
+    quotes = NamedQuotes({"3088": "艾訊", "3498": "陽程"})
+    tracker = Tracker(st, [], quotes, clock=clock)
+    tracker.refresh()
+    assert st.stock_names() == {"3088": "艾訊", "3498": "陽程"}
+    assert quotes.calls == [["3088"], ["3498"]]
+    tracker.refresh()
+    assert quotes.calls[2:] == [["3088"]]  # 已有股名就不再補查
+
+
+def test_name_survives_after_selling_everything():
+    st = _storage()
+    st.add_trades([_trade("a", "3088", Side.BUY, 0)], recorded_at=NOW)
+    quotes = NamedQuotes({"3088": "艾訊"})
+    tracker = Tracker(st, [], quotes, clock=Clock(NOW))
+    tracker.refresh()
+    st.add_trades([_trade("b", "3088", Side.SELL, 1)], recorded_at=NOW)
+    r = tracker.refresh()
+    assert r.snapshot.positions == ()
+    assert st.stock_names() == {"3088": "艾訊"}
+    assert quotes.calls == [["3088"]]
+
+
+def test_missing_name_does_not_affect_sync_and_retries_next_day():
+    for quotes in (NamedQuotes({"3088": "艾訊"}), NamedQuotes({"3088": "艾訊"}, fail_on=["3498"])):
+        clock = Clock(NOW)
+        st = _storage_with_sold_stock()
+        tracker = Tracker(st, [], quotes, clock=clock)
+        r = tracker.refresh()
+        tracker.refresh()
+        assert r.warnings == []
+        assert r.snapshot is not None
+        assert st.stock_names() == {"3088": "艾訊"}
+        assert quotes.calls.count(["3498"]) == 1  # 同一天不重查
+        clock.t = NOW + timedelta(days=1)
+        tracker.refresh()
+        assert quotes.calls.count(["3498"]) == 2

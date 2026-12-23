@@ -133,6 +133,13 @@ _MIGRATIONS: list[list[str]] = [
             value TEXT NOT NULL
         )""",
     ],
+    # v6 → v7：記住查到的股名，賣光後不再查報價的股票也能顯示
+    [
+        """CREATE TABLE stock_names (
+            symbol TEXT PRIMARY KEY,
+            name   TEXT NOT NULL CHECK (name <> '')
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
@@ -428,6 +435,18 @@ class Storage:
             self._conn.execute(
                 "INSERT OR REPLACE INTO app_state VALUES ('closes_checked_through', ?)", (day.isoformat(),)
             )
+
+    # ---- 股名 ----
+    def stock_names(self) -> dict[str, str]:
+        """查到過的股名 {股票代號: 股名}；沒查到過的代號不在裡面。"""
+        with self._lock:
+            return dict(self._conn.execute("SELECT symbol, name FROM stock_names").fetchall())
+
+    def save_stock_names(self, names: dict[str, str]) -> None:
+        """新增或更新股名；空白的略過，不會蓋掉已存的股名。"""
+        rows = [(symbol, name.strip()) for symbol, name in names.items() if name.strip()]
+        with self._lock, self._conn:
+            self._conn.executemany("INSERT OR REPLACE INTO stock_names VALUES (?, ?)", rows)
 
     def daily_equity(self, year: int | None = None) -> list[tuple[date, Decimal, Decimal, Decimal, Decimal]]:
         """每天一筆：取當天最後一次記錄。回傳（日期, 本金, 剩餘資金, 持股市值, 總價值），依日期排序。"""

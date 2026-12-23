@@ -248,3 +248,32 @@ def test_page_is_drawn_while_sync_is_still_running(env, monkeypatch):
     at.run()
     assert not at.exception
     assert "data-metric='syncing'" not in _html(at) and "同步完成後顯示" not in _html(at)
+
+
+def test_feed_and_trades_dialog_show_name_of_sold_out_stock(env, tmp_path):
+    from datetime import datetime, timedelta
+    from decimal import Decimal
+
+    from mymoney.models import CashFlow, CashFlowKind, Side, Trade
+    from mymoney.storage import Storage
+
+    now = datetime.now()
+    st = Storage(tmp_path / "app.db")
+    st.add_cash_flow(CashFlow("f1", CashFlowKind.DEPOSIT, Decimal("5000000"), now - timedelta(hours=1)))
+    st.add_trades(
+        [
+            Trade("manual", "a", "3498", Side.BUY, 1000, Decimal("150"), Decimal(0), Decimal(0), now),
+            Trade("manual", "b", "3498", Side.SELL, 1000, Decimal("151"), Decimal(0), Decimal(0), now),
+        ],
+        recorded_at=now,
+    )
+    st.save_stock_names({"3498": "陽程"})
+    st.close()
+
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert _html(at).count("3498 陽程") == 2  # 買進、賣出兩筆都有股名
+    at.button(key="open_feed_all").click().run()
+    assert not at.exception
+    table = next(d.value for d in at.dataframe if "股名" in d.value.columns)
+    assert set(table.loc[table["股票"] == "3498", "股名"]) == {"陽程"}

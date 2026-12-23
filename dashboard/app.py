@@ -420,6 +420,7 @@ def trades_dialog() -> None:
         st.info("還沒有成交紀錄。")
         return
     sales = sales_of(trades)
+    names = storage.stock_names()
     f1, f2, f3 = st.columns([1.3, 1.6, 2.2], vertical_alignment="bottom")
     sel_broker = f1.selectbox(
         "券商",
@@ -451,6 +452,7 @@ def trades_dialog() -> None:
                     "時間": t.traded_at,
                     "券商": broker_label(t.broker),
                     "股票": t.symbol,
+                    "股名": names.get(t.symbol, ""),
                     "買賣": "買進" if t.side is Side.BUY else "賣出",
                     "股數": t.quantity,
                     "價格": float(t.price),
@@ -637,12 +639,14 @@ def accounts_dialog(r: RefreshResult) -> None:
         st.success(f"帳本持股股數與券商庫存一致（{r.holdings_checked_at:%m/%d %H:%M} 核對）。")
     else:
         st.warning("帳本股數與券商庫存不一致，請確認是否有未記的配股、匯撥或成交。")
+        names = storage.stock_names()
         st.dataframe(
             pd.DataFrame(
                 [
                     {
                         "券商": broker_label(d.broker),
                         "股票": d.symbol,
+                        "股名": names.get(d.symbol, ""),
                         "帳本股數": d.ledger_qty,
                         "券商庫存": d.broker_qty,
                         "差額（券商 − 帳本）": d.broker_qty - d.ledger_qty,
@@ -933,14 +937,16 @@ def holdings_card(s: PortfolioSnapshot) -> None:
             st.caption("目前沒有持股。")
             return
         eq = s.total_equity
+        names = storage.stock_names()  # 剛啟動還沒有報價時，先用存下來的股名
         body = []
         for p in sorted(s.positions, key=lambda p: p.market_value or p.cost_basis, reverse=True):
             mv = p.market_value if p.market_value is not None else p.cost_basis
             ret = None if p.unrealized_pnl is None or not p.cost_basis else p.unrealized_pnl / p.cost_basis * 100
             price = "—" if p.market_price is None else f"{p.market_price:,.2f}"
             buy = "—" if p.buy_price is None else f"{p.buy_price:,.2f}"
+            name = p.name or names.get(p.symbol, "")
             body.append(
-                f"<tr><td>{escape(p.symbol)} <span class='mm-muted'>{escape(p.name)}</span></td>"
+                f"<tr><td>{escape(p.symbol)} <span class='mm-muted'>{escape(name)}</span></td>"
                 f"<td>{'••••' if privacy_on() else f'{p.quantity:,}'}</td><td>{buy}</td><td>{p.avg_cost:,.2f}</td>"
                 f"<td>{price}</td>"
                 f"<td>{money(mv)}</td><td class='{tone(p.unrealized_pnl)}'>{money(p.unrealized_pnl, sign=True)}</td>"
@@ -1083,7 +1089,7 @@ def feed_card(s: PortfolioSnapshot, r: RefreshResult) -> None:
                 open_dialog(trades_dialog)
             else:
                 open_dialog(flows_dialog, r)
-        names = {p.symbol: p.name for p in s.positions}
+        names = storage.stock_names()
         items = []
         if tab == FEED_TABS[0]:
             trades = storage.list_trades()
